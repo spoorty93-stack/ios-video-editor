@@ -1,0 +1,92 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate app icon
+        run: |
+          python3 - <<'PY'
+          import struct, zlib, os
+          w = h = 1024
+          raw = b""
+          for y in range(h):
+              raw += b"\x00"
+              for x in range(w):
+                  r = int(20 + 60 * x / w)
+                  g = int(10 + 40 * y / h)
+                  b = int(60 + 120 * (x + y) / (w + h))
+                  raw += bytes((r, g, b))
+          def chunk(tag, data):
+              c = struct.pack(">I", len(data)) + tag + data
+              return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(raw, 6))
+          png += chunk(b"IEND", b"")
+          path = "App/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          os.makedirs(os.path.dirname(path), exist_ok=True)
+          open(path, "wb").write(png)
+          print("icon bytes", len(png))
+          PY
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build Release without code signing
+        run: |
+          xcodebuild \
+            -project VideoEditor.xcodeproj \
+            -scheme VideoEditor \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: .app not found"
+            find build -name "*.app" || true
+            exit 1
+          fi
+          echo "Found app: $APP_PATH"
+          rm -rf Payload unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry unsigned.ipa Payload
+          rm -rf Payload
+
+      - name: Verify IPA
+        run: |
+          if [ ! -s unsigned.ipa ]; then
+            echo "ERROR: unsigned.ipa missing or empty"
+            exit 1
+          fi
+          ls -lh unsigned.ipa
+          unzip -l unsigned.ipa | head -n 30
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: unsigned.ipa
+          if-no-files-found: error
