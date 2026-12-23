@@ -69,7 +69,7 @@ enum Exporter {
                 info.isDolbyVision = true
                 info.isHDR = true
             }
-            if let ext = CMFormatDescriptionGetExtensions(desc) as? [String: Any] {
+            if let ext = (CMFormatDescriptionGetExtensions(desc) as NSDictionary?) as? [String: Any] {
                 let transfer = (ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String) ?? ""
                 let primaries = (ext[kCMFormatDescriptionExtension_ColorPrimaries as String] as? String) ?? ""
                 if transfer.contains("2084") || transfer.localizedCaseInsensitiveContains("PQ") {

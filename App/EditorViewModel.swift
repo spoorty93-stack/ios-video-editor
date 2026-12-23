@@ -4,6 +4,8 @@ import AVFoundation
 import CoreImage
 import Photos
 import SwiftUI
+import UIKit
+import QuartzCore
 import CoreTransferable
 import UniformTypeIdentifiers
 
