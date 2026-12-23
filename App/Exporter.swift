@@ -1,0 +1,499 @@
+import Foundation
+import AVFoundation
+import CoreImage
+import CoreMedia
+import UIKit
+
+struct ExportSettings {
+    var sourceURL: URL
+    var preset: ColorPreset
+    var adjustments: Adjustments
+    var trimStart: Double
+    var trimEnd: Double
+    var speed: Double
+    var aspect: AspectChoice
+    var title: String
+    var audioURL: URL?
+    var audioVolume: Double
+    var muteOriginal: Bool
+    var fps: Int
+    var preserveOriginal: Bool
+    var sourceInfo: SourceInfo
+}
+
+enum ExportError: LocalizedError {
+    case noVideoTrack
+    case readerFailed(String)
+    case writerFailed(String)
+    case passthroughFailed(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .noVideoTrack: return "لا يوجد مسار فيديو في الملف المختار."
+        case .readerFailed(let m): return "فشلت قراءة الفيديو: \(m)"
+        case .writerFailed(let m): return "فشلت كتابة الفيديو: \(m)"
+        case .passthroughFailed(let m): return "فشل التصدير بدون معالجة: \(m)"
+        case .cancelled: return "أُلغي التصدير."
+        }
+    }
+}
+
+enum Exporter {
+
+    // MARK: - فحص المصدر
+
+    static func inspect(url: URL) async -> SourceInfo {
+        let asset = AVURLAsset(url: url)
+        var info = SourceInfo()
+        if let duration = try? await asset.load(.duration) {
+            info.duration = CMTimeGetSeconds(duration)
+        }
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+              let track = tracks.first else { return info }
+        if let size = try? await track.load(.naturalSize),
+           let transform = try? await track.load(.preferredTransform) {
+            let oriented = size.applying(transform)
+            info.width = Int(abs(oriented.width).rounded())
+            info.height = Int(abs(oriented.height).rounded())
+        }
+        if let rate = try? await track.load(.nominalFrameRate) {
+            info.fps = Double(rate)
+        }
+        if let descriptions = try? await track.load(.formatDescriptions),
+           let desc = descriptions.first {
+            let subtype = CMFormatDescriptionGetMediaSubType(desc)
+            info.codec = fourCCString(subtype)
+            // Dolby Vision يظهر عادة بترميز dvh1 / dvhe داخل حاوية MP4/MOV.
+            if info.codec == "dvh1" || info.codec == "dvhe" || info.codec == "dvav" {
+                info.isDolbyVision = true
+                info.isHDR = true
+            }
+            if let ext = CMFormatDescriptionGetExtensions(desc) as? [String: Any] {
+                let transfer = (ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String) ?? ""
+                let primaries = (ext[kCMFormatDescriptionExtension_ColorPrimaries as String] as? String) ?? ""
+                if transfer.contains("2084") || transfer.localizedCaseInsensitiveContains("PQ") {
+                    info.isHDR = true
+                    info.transferFunction = "PQ"
+                } else if transfer.localizedCaseInsensitiveContains("HLG") || transfer.contains("2100") {
+                    info.isHDR = true
+                    info.transferFunction = "HLG"
+                }
+                if primaries.contains("2020") && info.isHDR {
+                    // تأكيد إضافي على HDR واسع النطاق.
+                    info.isHDR = true
+                }
+            }
+        }
+        return info
+    }
+
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        let bytes: [UInt8] = [
+            UInt8((code >> 24) & 0xff), UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff), UInt8(code & 0xff)
+        ]
+        return String(bytes: bytes, encoding: .ascii) ?? "—"
+    }
+
+    // MARK: - نقطة الدخول
+
+    static func export(settings: ExportSettings,
+                       progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        if settings.preserveOriginal {
+            return try await passthroughExport(settings: settings, progress: progress)
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try filteredExport(settings: settings, progress: progress)
+        }.value
+    }
+
+    // MARK: - وضع الحفاظ على الأصلي (Passthrough)
+    // ينسخ المسارات كما هي دون إعادة ترميز، فيحافظ على بيانات Dolby Vision
+    // الديناميكية. في هذا الوضع تُتجاهل الفلاتر والنص والصوت الخارجي والسرعة،
+    // ويُطبَّق القص فقط.
+
+    private static func passthroughExport(settings: ExportSettings,
+                                          progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        let asset = AVURLAsset(url: settings.sourceURL)
+        guard let session = AVAssetExportSession(asset: asset,
+                                                 presetName: AVAssetExportPresetPassthrough) else {
+            throw ExportError.passthroughFailed("تعذّر إنشاء جلسة التصدير.")
+        }
+        let outURL = outputURL(extension: "mov")
+        session.outputURL = outURL
+        session.outputFileType = .mov
+        let start = CMTime(seconds: max(0, settings.trimStart), preferredTimescale: 600)
+        let end = CMTime(seconds: max(settings.trimStart + 0.1, settings.trimEnd), preferredTimescale: 600)
+        session.timeRange = CMTimeRange(start: start, end: end)
+        session.shouldOptimizeForNetworkUse = false
+
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            progress(Double(session.progress))
+        }
+        defer { timer.invalidate() }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { continuation.resume() }
+        }
+        progress(1)
+        switch session.status {
+        case .completed:
+            return outURL
+        case .cancelled:
+            throw ExportError.cancelled
+        default:
+            throw ExportError.passthroughFailed(session.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+    }
+
+    // MARK: - التصدير مع الفلاتر (Reader/Writer)
+
+    private static func outputURL(extension ext: String) -> URL {
+        let name = "video-edited-\(Int(Date().timeIntervalSince1970)).\(ext)"
+        return FileManager.default.temporaryDirectory.appendingPathComponent(name)
+    }
+
+    /// حجم الإخراج: يحافظ على أبعاد المصدر (بحد أقصى 3840 للضلع الطويل)،
+    /// ويقصّ من المنتصف لنسب الأبعاد المطلوبة. الأبعاد زوجية دائمًا لمتطلبات HEVC.
+    private static func renderSize(source: SourceInfo, aspect: AspectChoice) -> CGSize {
+        var w = CGFloat(max(2, source.width))
+        var h = CGFloat(max(2, source.height))
+        let maxSide: CGFloat = 3840
+        let scale = min(1, maxSide / max(w, h))
+        w *= scale; h *= scale
+        if let ratio = aspect.ratio {
+            let current = w / h
+            if current > ratio {
+                w = h * ratio
+            } else {
+                h = w / ratio
+            }
+        }
+        func even(_ v: CGFloat) -> CGFloat { max(2, (v / 2).rounded() * 2) }
+        return CGSize(width: even(w), height: even(h))
+    }
+
+    private static func filteredExport(settings: ExportSettings,
+                                       progress: @escaping @Sendable (Double) -> Void) throws -> URL {
+        // بناء Composition: فيديو + صوت أصلي (مقصوص ومسرّع) + صوت خارجي.
+        let source = AVURLAsset(url: settings.sourceURL)
+        let semaphore = DispatchSemaphore(value: 0)
+        var compositionBox: AVMutableComposition?
+        var audioMixBox: AVMutableAudioMix?
+        var transformBox: CGAffineTransform = .identity
+        var buildError: Error?
+        Task {
+            do {
+                let built = try await buildComposition(settings: settings, source: source)
+                compositionBox = built.0
+                audioMixBox = built.1
+                transformBox = built.2
+            } catch {
+                buildError = error
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        if let buildError { throw buildError }
+        guard let composition = compositionBox else { throw ExportError.noVideoTrack }
+
+        let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / max(0.1, settings.speed))
+        let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect)
+        let fps = max(1, settings.fps)
+        let isHDR = settings.sourceInfo.isHDR
+
+        // القارئ
+        let reader = try AVAssetReader(asset: composition)
+        reader.timeRange = CMTimeRange(start: .zero,
+                                       duration: CMTime(seconds: outputDuration, preferredTimescale: 600))
+        guard let videoTrack = composition.tracks(withMediaType: .video).first else {
+            throw ExportError.noVideoTrack
+        }
+        let pixelFormat: OSType = isHDR
+            ? kCVPixelFormatType_64RGBAHalf
+            : kCVPixelFormatType_32BGRA
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat
+        ])
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else { throw ExportError.readerFailed("تعذّرت إضافة مخرج الفيديو.") }
+        reader.add(videoOutput)
+
+        var audioOutput: AVAssetReaderAudioMixOutput?
+        let audioTracks = composition.tracks(withMediaType: .audio)
+        if !audioTracks.isEmpty {
+            let out = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ])
+            out.audioMix = audioMixBox
+            out.alwaysCopiesSampleData = false
+            if reader.canAdd(out) {
+                reader.add(out)
+                audioOutput = out
+            }
+        }
+
+        // الكاتب
+        let outURL = outputURL(extension: "mp4")
+        let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = false
+
+        let bitrate = Int(min(60_000_000, max(8_000_000,
+            Double(size.width * size.height) * Double(fps) * 0.12)))
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitrate,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+            AVVideoAllowFrameReorderingKey: true
+        ]
+        compression[AVVideoProfileLevelKey] = isHDR
+            ? AVVideoProfileLevel_HEVC_Main10_AutoLevel
+            : AVVideoProfileLevel_HEVC_Main_AutoLevel
+
+        var videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: Int(size.width),
+            AVVideoHeightKey: Int(size.height),
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        if isHDR {
+            let transfer = settings.sourceInfo.transferFunction == "HLG"
+                ? AVVideoTransferFunction_ITU_R_2100_HLG
+                : AVVideoTransferFunction_SMPTE_ST_2084_PQ
+            videoSettings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: transfer,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        }
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        // مدة إطار ثابتة = معدل إطارات ثابت CFR.
+        videoInput.mediaTimeScale = CMTimeScale(fps)
+        guard writer.canAdd(videoInput) else { throw ExportError.writerFailed("تعذّرت إضافة مدخل الفيديو.") }
+        writer.add(videoInput)
+
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                kCVPixelBufferWidthKey as String: Int(size.width),
+                kCVPixelBufferHeightKey as String: Int(size.height)
+            ])
+
+        var audioInput: AVAssetWriterInput?
+        if audioOutput != nil {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 192_000
+            ])
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        }
+
+        guard reader.startReading() else {
+            throw ExportError.readerFailed(reader.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+        guard writer.startWriting() else {
+            throw ExportError.writerFailed(writer.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        // الصوت على خيط مستقل.
+        let group = DispatchGroup()
+        if let audioOutput, let audioInput {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                while let sample = audioOutput.copyNextSampleBuffer() {
+                    while !audioInput.isReadyForMoreMediaData {
+                        Thread.sleep(forTimeInterval: 0.005)
+                    }
+                    if !audioInput.append(sample) { break }
+                }
+                audioInput.markAsFinished()
+                group.leave()
+            }
+        }
+
+        // الفيديو: إعادة أخذ عينات زمنية لإنتاج CFR ثابت (تكرار/حذف عند الحاجة).
+        let title = VideoProcessor.titleImage(text: settings.title, size: size)
+        let renderRect = CGRect(origin: .zero, size: size)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let frameStep = 1.0 / Double(fps)
+        var nextOutTime = 0.0
+        var lastImage: CIImage?
+        var lastProgress = -1.0
+        var frameIndex: Int64 = 0
+
+        func appendFrame(_ image: CIImage, at seconds: Double) {
+            guard let pool = adaptor.pixelBufferPool else { return }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            guard let pixelBuffer = buffer else { return }
+            VideoProcessor.ciContext.render(image, to: pixelBuffer,
+                                            bounds: renderRect, colorSpace: colorSpace)
+            while !videoInput.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            // زمن عرض عقلاني دقيق: إطار رقم n عند n/fps تمامًا (CFR حقيقي).
+            let time = CMTime(value: frameIndex, timescale: CMTimeScale(fps))
+            frameIndex += 1
+            _ = adaptor.append(pixelBuffer, withPresentationTime: time)
+            let p = min(1, seconds / outputDuration)
+            if p - lastProgress > 0.02 {
+                lastProgress = p
+                progress(p)
+            }
+        }
+
+        func process(_ sample: CMSampleBuffer) -> CIImage? {
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
+            var image = CIImage(cvPixelBuffer: pixelBuffer)
+            // تطبيق تحويل اتجاه المصدر (مهم لفيديوهات آيفون العمودية).
+            if transformBox != .identity {
+                image = image.transformed(by: transformBox)
+            }
+            if image.extent.origin != .zero {
+                image = image.transformed(by: CGAffineTransform(
+                    translationX: -image.extent.origin.x,
+                    y: -image.extent.origin.y))
+            }
+            // ملء الإطار مع قصّ من المنتصف لنسبة الأبعاد المطلوبة.
+            let scale = max(size.width / image.extent.width,
+                            size.height / image.extent.height)
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let dx = (size.width - image.extent.width) / 2 - image.extent.origin.x
+            let dy = (size.height - image.extent.height) / 2 - image.extent.origin.y
+            image = image.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+            image = image.cropped(to: renderRect)
+            image = VideoProcessor.filtered(image, preset: settings.preset, adj: settings.adjustments)
+            if let title {
+                image = title.composited(over: image).cropped(to: renderRect)
+            }
+            return image
+        }
+
+        while let sample = videoOutput.copyNextSampleBuffer() {
+            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+            guard let image = process(sample) else { continue }
+            // املأ الفجوات بتكرار الإطار السابق حتى زمن هذا الإطار.
+            while nextOutTime < pts - frameStep * 0.5, let last = lastImage {
+                appendFrame(last, at: nextOutTime)
+                nextOutTime += frameStep
+            }
+            if nextOutTime <= pts + frameStep * 0.5 {
+                appendFrame(image, at: nextOutTime)
+                nextOutTime += frameStep
+            }
+            lastImage = image
+        }
+        // أكمل حتى نهاية المدة المطلوبة.
+        while nextOutTime < outputDuration, let last = lastImage {
+            appendFrame(last, at: nextOutTime)
+            nextOutTime += frameStep
+        }
+        videoInput.markAsFinished()
+        group.wait()
+
+        let finishSemaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { finishSemaphore.signal() }
+        finishSemaphore.wait()
+        progress(1)
+
+        if writer.status == .failed {
+            throw ExportError.writerFailed(writer.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+        if reader.status == .failed {
+            throw ExportError.readerFailed(reader.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+        return outURL
+    }
+
+    // MARK: - بناء التركيبة والمزج الصوتي
+
+    private static func buildComposition(settings: ExportSettings,
+                                         source: AVURLAsset) async throws
+        -> (AVMutableComposition, AVMutableAudioMix?, CGAffineTransform) {
+        let composition = AVMutableComposition()
+        let trimStart = max(0, settings.trimStart)
+        let trimDuration = max(0.1, settings.trimEnd - trimStart)
+        let range = CMTimeRange(start: CMTime(seconds: trimStart, preferredTimescale: 600),
+                                duration: CMTime(seconds: trimDuration, preferredTimescale: 600))
+        let outputDuration = trimDuration / max(0.1, settings.speed)
+
+        guard let sourceVideo = try await source.loadTracks(withMediaType: .video).first,
+              let compVideo = composition.addMutableTrack(withMediaType: .video,
+                                                          preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw ExportError.noVideoTrack }
+        try compVideo.insertTimeRange(range, of: sourceVideo, at: .zero)
+        if let transform = try? await sourceVideo.load(.preferredTransform) {
+            compVideo.preferredTransform = transform
+        }
+
+        var mixParams: [AVMutableAudioMixInputParameters] = []
+
+        if !settings.muteOriginal,
+           let sourceAudio = try await source.loadTracks(withMediaType: .audio).first,
+           let compAudio = composition.addMutableTrack(withMediaType: .audio,
+                                                       preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try compAudio.insertTimeRange(range, of: sourceAudio, at: .zero)
+            let params = AVMutableAudioMixInputParameters(track: compAudio)
+            params.setVolume(1.0, at: .zero)
+            mixParams.append(params)
+        }
+
+        // تسريع/إبطاء كل ما أُدرج حتى الآن (فيديو + صوت أصلي).
+        if abs(settings.speed - 1.0) > 0.001 {
+            composition.scaleTimeRange(
+                CMTimeRange(start: .zero,
+                            duration: CMTime(seconds: trimDuration, preferredTimescale: 600)),
+                toDuration: CMTime(seconds: outputDuration, preferredTimescale: 600))
+        }
+
+        // الصوت الخارجي: يُكرَّر أو يُقصّ ليغطي مدة الإخراج، دون تغيير سرعته.
+        if let audioURL = settings.audioURL {
+            let audioAsset = AVURLAsset(url: audioURL)
+            if let extTrack = try await audioAsset.loadTracks(withMediaType: .audio).first,
+               let compExt = composition.addMutableTrack(withMediaType: .audio,
+                                                         preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let extDuration = CMTimeGetSeconds(try await audioAsset.load(.duration))
+                if extDuration > 0.05 {
+                    var inserted = 0.0
+                    while inserted < outputDuration - 0.01 {
+                        let chunk = min(extDuration, outputDuration - inserted)
+                        try compExt.insertTimeRange(
+                            CMTimeRange(start: .zero,
+                                        duration: CMTime(seconds: chunk, preferredTimescale: 600)),
+                            of: extTrack,
+                            at: CMTime(seconds: inserted, preferredTimescale: 600))
+                        inserted += chunk
+                    }
+                    let params = AVMutableAudioMixInputParameters(track: compExt)
+                    params.setVolume(Float(max(0, min(1.5, settings.audioVolume))), at: .zero)
+                    mixParams.append(params)
+                }
+            }
+        }
+
+        var mix: AVMutableAudioMix?
+        if !mixParams.isEmpty {
+            let m = AVMutableAudioMix()
+            m.inputParameters = mixParams
+            mix = m
+        }
+        let transform = (try? await sourceVideo.load(.preferredTransform)) ?? .identity
+        return (composition, mix, transform)
+    }
+}
