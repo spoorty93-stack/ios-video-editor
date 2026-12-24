@@ -24,6 +24,14 @@
 	<true/>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>نحتاج الإذن لحفظ الفيديو بعد التصدير في مكتبة الصور.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.qah.videoeditor.export</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>نحتاج الوصول إلى الصور لاستيراد الفيديوهات التي تريد تعديلها.</string>
 	<key>UILaunchScreen</key>

@@ -350,7 +350,7 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
-    @Published var aiDeblurStrength: Double = 0.65
+    @Published var aiDeblurStrength: Double = 0.8
     let aiModelManager = AIUpscaleModelManager()
     let deblurModelManager = AIDeblurModelManager()
     @Published var isExporting = false
@@ -494,6 +494,7 @@ final class EditorViewModel: ObservableObject {
             return
         }
         isExporting = true
+        ExportBackgroundManager.shared.beginExport()
         exportProgress = 0
         exportedURL = nil
         savedToPhotos = false
@@ -527,18 +528,18 @@ final class EditorViewModel: ObservableObject {
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
             : (aiUpscale && aiDeblur
-               ? "جارٍ التصدير بنموذجي AI (إزالة غواشة + Upscale)… بطيء جدًا ويسخّن الجهاز، ابقَ داخل التطبيق."
+               ? "جارٍ التصدير بنموذجي AI (إزالة غواشة + Upscale)… بطيء جدًا ويسخّن الجهاز، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                : (aiUpscale
-               ? "جارٍ التصدير بـ AI Upscale (Real-ESRGAN)… بطيء ويسخّن الجهاز، ابقَ داخل التطبيق."
+               ? "جارٍ التصدير بـ AI Upscale (Real-ESRGAN)… بطيء ويسخّن الجهاز، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                : (aiDeblur
-               ? "جارٍ التصدير بمساعد AI إزالة الغواشة… بطيء ويسخّن الجهاز، ابقَ داخل التطبيق."
+               ? "جارٍ التصدير بمساعد AI إزالة الغواشة… بطيء ويسخّن الجهاز، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                : (advancedZoomExport
-               ? "جارٍ التصدير بتوضيح الزوم الطبيعي (بدون حدة زائدة)… أبطأ من المعتاد، ابقَ داخل التطبيق."
+               ? "جارٍ التصدير بتوضيح الزوم الطبيعي (بدون حدة زائدة)… أبطأ من المعتاد، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                : (sceneDolby
-                  ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… ابقَ داخل التطبيق."
+                  ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                   : (smartDolby
-                  ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
-                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))))))
+                  ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
+                  : "جارٍ التصدير… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك حتى ينتهي."))))))
         Task {
             do {
                 let url = try await Exporter.export(settings: settings,
@@ -548,12 +549,14 @@ final class EditorViewModel: ObservableObject {
                 }
                 exportedURL = url
                 let sizeMB = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                // حفظ تلقائي مباشر في الصور دون زر إضافي.
-                statusMessage = String(format: "اكتمل التصدير (%.1f MB). جارٍ الحفظ في الصور…",
+                // حفظ تلقائي مباشر في الاستديو دون زر إضافي.
+                statusMessage = String(format: "اكتمل التصدير (%.1f MB). جارٍ الحفظ في الاستديو…",
                                        Double(sizeMB) / 1_048_576.0)
                 await saveExportedToPhotos(url: url, sizeMB: sizeMB)
             } catch {
                 statusMessage = "فشل التصدير: \(error.localizedDescription)"
+                ExportBackgroundManager.shared.finishExport(
+                    success: false, message: statusMessage)
             }
             isExporting = false
             // أعد تشغيل المعاينة التي أُوقفت قبل التصدير.
@@ -568,8 +571,10 @@ final class EditorViewModel: ObservableObject {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             savedToPhotos = false
-            statusMessage = String(format: "اكتمل التصدير (%.1f MB) لكن لا توجد صلاحية حفظ في الصور. شاركه أو فعّل الصلاحية ثم أعد الحفظ.",
+            statusMessage = String(format: "اكتمل التصدير (%.1f MB) لكن لا توجد صلاحية حفظ في الاستديو. شاركه أو فعّل الصلاحية ثم أعد الحفظ.",
                                    Double(sizeMB) / 1_048_576.0)
+            ExportBackgroundManager.shared.finishExport(
+                success: true, message: statusMessage)
             return
         }
         do {
@@ -577,11 +582,15 @@ final class EditorViewModel: ObservableObject {
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }
             savedToPhotos = true
-            statusMessage = String(format: "اكتمل التصدير وحُفظ في الصور مباشرة (%.1f MB) ✅",
+            statusMessage = String(format: "اكتمل التصدير وحُفظ في الاستديو مباشرة (%.1f MB) ✅",
                                    Double(sizeMB) / 1_048_576.0)
+            ExportBackgroundManager.shared.finishExport(
+                success: true, message: statusMessage)
         } catch {
             savedToPhotos = false
-            statusMessage = "اكتمل التصدير لكن تعذّر الحفظ في الصور: \(error.localizedDescription)"
+            statusMessage = "اكتمل التصدير لكن تعذّر الحفظ في الاستديو: \(error.localizedDescription)"
+            ExportBackgroundManager.shared.finishExport(
+                success: true, message: statusMessage)
         }
     }
 

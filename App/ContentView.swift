@@ -71,6 +71,8 @@ struct ContentView: View {
     @State private var showAudioImporter = false
     @State private var selectedTool: EditorTool = .edit
     @State private var scrubTime: Double?
+    @State private var showWelcome = true
+    @Environment(\.openURL) private var openURL
 
     private let accent = Color(red: 0.0, green: 0.83, blue: 0.72)
     private let panelColor = Color(red: 0.07, green: 0.07, blue: 0.09)
@@ -106,6 +108,9 @@ struct ContentView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+        .overlay {
+            if showWelcome { welcomeOverlay }
+        }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .environment(\.layoutDirection, .rightToLeft)
@@ -132,6 +137,73 @@ struct ContentView: View {
                 ShareSheet(items: [url])
             }
         }
+    }
+
+    /// واجهة ترحيب احترافية عند فتح التطبيق، قابلة للإغلاق فورًا،
+    /// مع رابط تليكرام للاستفسار.
+    private var welcomeOverlay: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.02, green: 0.05, blue: 0.08),
+                                    Color(red: 0.0, green: 0.16, blue: 0.15),
+                                    Color.black],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                Spacer()
+                Image(systemName: "film.stack.fill")
+                    .font(.system(size: 64))
+                    .foregroundStyle(accent)
+                Text("محرر الفيديو الاحترافي")
+                    .font(.largeTitle.bold())
+                    .foregroundStyle(.white)
+                Text("مونتاج عربي بجودة سينمائية: فلاتر احترافية، Dolby Vision ذكي، وتوضيح زوم بالذكاء الاصطناعي")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+                Spacer()
+                VStack(spacing: 12) {
+                    Text("للاستفسار عن التطبيق أكثر يرجى مراسلتي على التليكرام")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                    Button {
+                        if let url = URL(string: "https://t.me/dr_spoorty") {
+                            openURL(url)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "paperplane.fill")
+                            Text("@dr_spoorty")
+                                .font(.headline)
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Color(red: 0.16, green: 0.65, blue: 0.95))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
+                    Button {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            showWelcome = false
+                        }
+                    } label: {
+                        Text("ابدأ التحرير")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(accent)
+                            .foregroundStyle(.black)
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 36)
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .transition(.opacity)
     }
 
     private func handleImport(_ result: Result<URL, Error>, action: (URL) -> Void) {
@@ -294,7 +366,7 @@ struct ContentView: View {
                             .scaleEffect(1.4)
                         Text(String(format: "جارٍ التصدير… %.0f%%", vm.exportProgress * 100))
                             .font(.subheadline.bold())
-                        Text("ابقَ داخل التطبيق حتى ينتهي")
+                        Text("يمكنك الخروج؛ سيحاول إكمال التصدير بالخلفية وإشعارك")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -546,7 +618,7 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("الافتراضي 1080p بمعدل 60 إطارًا ثابتًا، وهو الأنسب لمصدر 4K: تصغير عالي الجودة وبتريت عالٍ وحفظ تلقائي في الصور. «الأصلية» تحافظ على الدقة كاملة (حتى 4K) لكنها أثقل وأبطأ، و720p لملف أصغر. عند 120 إطارًا تُحدّ الدقة تلقائيًا لحماية الذاكرة.")
+            Text("الافتراضي 1080p بمعدل 60 إطارًا ثابتًا، وهو الأنسب لمصدر 4K: تصغير عالي الجودة وبتريت عالٍ وحفظ تلقائي في الاستديو. «الأصلية» تحافظ على الدقة كاملة (حتى 4K) لكنها أثقل وأبطأ، و720p لملف أصغر. عند 120 إطارًا تُحدّ الدقة تلقائيًا لحماية الذاكرة.")
                 .font(.caption2).foregroundStyle(.secondary)
             if !vm.exportResolutionText.isEmpty {
                 Text(vm.exportResolutionText)
@@ -685,10 +757,10 @@ struct ContentView: View {
                 .tint(accent)
             }
 
-            Text("بعد اكتمال التصدير يُحفظ الفيديو في الصور تلقائيًا.")
+            Text("بعد اكتمال التصدير يُحفظ الفيديو في الاستديو تلقائيًا. يمكنك الخروج من التطبيق أثناء التصدير؛ سيحاول إكماله بالخلفية وإشعارك عند الانتهاء، لكن iOS قد يعلّق التصديرات الطويلة جدًا حتى تعود للتطبيق أو يُشحن الجهاز.")
                 .font(.caption2).foregroundStyle(.secondary)
             Button { vm.export() } label: {
-                Label("تصدير وحفظ في الصور", systemImage: "film.stack")
+                Label("تصدير وحفظ في الاستديو", systemImage: "film.stack")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -700,7 +772,7 @@ struct ContentView: View {
 
             if vm.exportedURL != nil {
                 if vm.savedToPhotos {
-                    Label("حُفظ في الصور ✅", systemImage: "checkmark.circle.fill")
+                    Label("حُفظ في الاستديو ✅", systemImage: "checkmark.circle.fill")
                         .font(.subheadline.bold()).foregroundStyle(accent)
                 }
                 HStack(spacing: 12) {

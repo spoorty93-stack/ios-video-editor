@@ -144,7 +144,7 @@ final class AIUpscaleModelManager: ObservableObject {
                 modelURL = compiledURL
             }
             let config = MLModelConfiguration()
-            config.computeUnits = .all   // Neural Engine + GPU + CPU
+            config.computeUnits = .cpuAndNeuralEngine   // ANE أولًا وأقل منافسة مع GPU
             let model = try MLModel(contentsOf: modelURL, configuration: config)
             cachedModel = model
             state = .ready
@@ -227,7 +227,7 @@ final class AIUpscaler: @unchecked Sendable {
     private let context: CIContext
 
     private static let tile = 256
-    private static let overlap = 16
+    private static let overlap = 32
     private static let scale = 4
 
     init(model: MLModel, context: CIContext) {
@@ -422,47 +422,44 @@ final class AIUpscaler: @unchecked Sendable {
         return x
     }
 
-    /// دمج مربع مخرج 1024×1024 بوزن متدرج عند الحواف المتداخلة.
+    /// نافذة جيبية (Hann) كاملة على مربع المخرج 1024: تلاشي سلس
+    /// نحو الحواف فلا فواصل/مربعات مهما كان التداخل الفعلي.
+    private static let window: [Float] = (0..<(tile * scale)).map { i in
+        let phase = Float.pi * (Float(i) + 0.5) / Float(tile * scale)
+        let v = sin(phase)
+        return max(v * v, 1e-6)
+    }
+
     private static func blend(tile tileData: [Float], into accum: inout [Float],
                               weights: inout [Float],
                               outW: Int, outH: Int,
                               originX: Int, originY: Int) {
         let o = tile * scale
-        let feather = overlap * scale
-        for y in 0..<o {
-            let gy = originY + y
-            if gy < 0 || gy >= outH { continue }
-            let wy = edgeWeight(position: y, size: o, feather: feather,
-                                atStart: originY == 0,
-                                atEnd: originY + o >= outH)
-            for x in 0..<o {
-                let gx = originX + x
-                if gx < 0 || gx >= outW { continue }
-                let wx = edgeWeight(position: x, size: o, feather: feather,
-                                    atStart: originX == 0,
-                                    atEnd: originX + o >= outW)
-                let w = wx * wy
-                if w <= 0 { continue }
-                let gi = gy * outW + gx
-                weights[gi] += w
-                let ti = (y * o + x) * 3
-                accum[gi * 3] += tileData[ti] * w
-                accum[gi * 3 + 1] += tileData[ti + 1] * w
-                accum[gi * 3 + 2] += tileData[ti + 2] * w
+        let win = Self.window
+        accum.withUnsafeMutableBufferPointer { acc in
+            weights.withUnsafeMutableBufferPointer { wts in
+                tileData.withUnsafeBufferPointer { src in
+                    for y in 0..<o {
+                        let gy = originY + y
+                        if gy < 0 || gy >= outH { continue }
+                        let wy = win[y]
+                        let rowBase = gy * outW
+                        let srcRow = y * o * 3
+                        for x in 0..<o {
+                            let gx = originX + x
+                            if gx < 0 || gx >= outW { continue }
+                            let w = win[x] * wy
+                            let gi = rowBase + gx
+                            wts[gi] += w
+                            let ti = srcRow + x * 3
+                            acc[gi * 3] += src[ti] * w
+                            acc[gi * 3 + 1] += src[ti + 1] * w
+                            acc[gi * 3 + 2] += src[ti + 2] * w
+                        }
+                    }
+                }
             }
         }
-    }
-
-    private static func edgeWeight(position: Int, size: Int, feather: Int,
-                                   atStart: Bool, atEnd: Bool) -> Float {
-        var w: Float = 1
-        if !atStart, position < feather {
-            w = min(w, Float(position + 1) / Float(feather + 1))
-        }
-        if !atEnd, position >= size - feather {
-            w = min(w, Float(size - position) / Float(feather + 1))
-        }
-        return max(w, 0.001)
     }
 
     /// رسم CIImage إلى بكسلات BGRA صفًا صفًا (صف 0 = أعلى الإطار).

@@ -150,7 +150,7 @@ final class AIDeblurModelManager: NSObject, ObservableObject {
                 modelURL = compiledURL
             }
             let config = MLModelConfiguration()
-            config.computeUnits = .all   // Neural Engine + GPU + CPU
+            config.computeUnits = .cpuAndNeuralEngine   // ANE أولًا: أسرع لهذا النموذج وأقل منافسة مع GPU للمعالجة اللونية
             let model = try MLModel(contentsOf: modelURL, configuration: config)
             cachedModel = model
             state = .ready
@@ -317,7 +317,8 @@ enum AIDeblurError: LocalizedError {
 /// متداخلة وخياطة بدمج متدرج، ثم مزج محدود مع الأصلي بقوة
 /// يضبطها المستخدم حتى لا تُفرض حدة أو مظهر مصطنع.
 ///
-/// عمليًا يُعالج الإطار بنصف دقة الإخراج (سقف 960 للضلع الطويل)
+/// عمليًا يُعالج الإطار بسقف 1080 للضلع الطويل (نفس عدد المربعات
+/// تقريبًا كسقف 960 عند 1080×1920، لكن بتفاصيل أوضح)
 /// ثم يُعاد إلى دقة الإخراج Lanczos ويُمزج؛ معالجة 1080×1920
 /// كاملة بالمربعات أثقل بكثير على A13، خصوصًا مع AI Upscale.
 final class AIDeblurrer: @unchecked Sendable {
@@ -346,7 +347,7 @@ final class AIDeblurrer: @unchecked Sendable {
         let mix = min(max(strength, 0), 1)
         guard mix > 0.01 else { return image }
         let longSide = max(targetSize.width, targetSize.height)
-        let workScale = min(1, 960 / max(1, longSide))
+        let workScale = min(1, 1080 / max(1, longSide))
         let workW = max(16, Int((targetSize.width * workScale).rounded()))
         let workH = max(16, Int((targetSize.height * workScale).rounded()))
 
@@ -471,46 +472,46 @@ final class AIDeblurrer: @unchecked Sendable {
         return x
     }
 
-    private static func blend(tile: [Float], into accum: inout [Float],
+    /// نافذة جيبية (Hann) كاملة على المربع: وزن كل مربع يتلاشى
+    /// بسلاسة نحو حوافه، فلا حدود مرئية مهما كان التداخل الفعلي
+    /// بين المربعات (آخر مربع ملتصق بالحافة يتداخل كثيرًا مع سابقه،
+    /// والوزن الخطي القصير السابق كان يترك مربعات خفيفة واضحة).
+    private static let window: [Float] = (0..<tile).map { i in
+        let phase = Float.pi * (Float(i) + 0.5) / Float(tile)
+        let v = sin(phase)
+        return max(v * v, 1e-6)
+    }
+
+    private static func blend(tile tileData: [Float], into accum: inout [Float],
                               weights: inout [Float],
                               outW: Int, outH: Int,
                               originX: Int, originY: Int) {
         let o = Self.tile
-        let feather = overlap
-        for y in 0..<o {
-            let gy = originY + y
-            if gy < 0 || gy >= outH { continue }
-            let wy = edgeWeight(position: y, size: o, feather: feather,
-                                atStart: originY == 0,
-                                atEnd: originY + o >= outH)
-            for x in 0..<o {
-                let gx = originX + x
-                if gx < 0 || gx >= outW { continue }
-                let wx = edgeWeight(position: x, size: o, feather: feather,
-                                    atStart: originX == 0,
-                                    atEnd: originX + o >= outW)
-                let w = wx * wy
-                if w <= 0 { continue }
-                let gi = gy * outW + gx
-                weights[gi] += w
-                let ti = (y * o + x) * 3
-                accum[gi * 3] += tile[ti] * w
-                accum[gi * 3 + 1] += tile[ti + 1] * w
-                accum[gi * 3 + 2] += tile[ti + 2] * w
+        let win = Self.window
+        accum.withUnsafeMutableBufferPointer { acc in
+            weights.withUnsafeMutableBufferPointer { wts in
+                tileData.withUnsafeBufferPointer { src in
+                    for y in 0..<o {
+                        let gy = originY + y
+                        if gy < 0 || gy >= outH { continue }
+                        let wy = win[y]
+                        let rowBase = gy * outW
+                        let srcRow = y * o * 3
+                        for x in 0..<o {
+                            let gx = originX + x
+                            if gx < 0 || gx >= outW { continue }
+                            let w = win[x] * wy
+                            let gi = rowBase + gx
+                            wts[gi] += w
+                            let ti = srcRow + x * 3
+                            acc[gi * 3] += src[ti] * w
+                            acc[gi * 3 + 1] += src[ti + 1] * w
+                            acc[gi * 3 + 2] += src[ti + 2] * w
+                        }
+                    }
+                }
             }
         }
-    }
-
-    private static func edgeWeight(position: Int, size: Int, feather: Int,
-                                   atStart: Bool, atEnd: Bool) -> Float {
-        var w: Float = 1
-        if !atStart, position < feather {
-            w = min(w, Float(position + 1) / Float(feather + 1))
-        }
-        if !atEnd, position >= size - feather {
-            w = min(w, Float(size - position) / Float(feather + 1))
-        }
-        return max(w, 0.001)
     }
 
     private func renderBGRA(_ image: CIImage, width: Int,

@@ -48,6 +48,10 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CADisableMinimumFrameDurationOnPhone: true
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.qah.videoeditor.export
+        UIBackgroundModes:
+          - processing
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qah.videoeditor
