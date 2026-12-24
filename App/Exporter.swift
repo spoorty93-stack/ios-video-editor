@@ -37,6 +37,10 @@ struct ExportSettings {
     /// AI Upscale حقيقي بنموذج Real-ESRGAN General x4v3 عند التصدير
     /// (يُنزَّل أول استخدام). أبطأ بكثير ويسخّن الجهاز؛ بلا حدة إضافية.
     var aiUpscale: Bool = false
+    /// مساعد AI إزالة الغواشة (DeblurPro/NAFNet) عند التصدير،
+    /// قبل AI Upscale إن فُعّلا معًا. مزج محدود بقوة المستخدم.
+    var aiDeblur: Bool = false
+    var aiDeblurStrength: Double = 0.65
     var sourceInfo: SourceInfo
 }
 
@@ -123,6 +127,7 @@ enum Exporter {
     @MainActor
     static func export(settings: ExportSettings,
                        aiModelManager: AIUpscaleModelManager? = nil,
+                       deblurModelManager: AIDeblurModelManager? = nil,
                        progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         if settings.preserveOriginal {
             return try await passthroughExport(settings: settings, progress: progress)
@@ -144,9 +149,26 @@ enum Exporter {
                     + " أعد المحاولة أو أوقف AI Upscale للتصدير بدونه.")
             }
         }
+        var aiDeblurrer: AIDeblurrer?
+        if settings.aiDeblur {
+            guard let deblurModelManager else {
+                throw ExportError.aiModel("نموذج إزالة الغواشة غير مهيأ.")
+            }
+            do {
+                let model = try await deblurModelManager.ensureModel()
+                aiDeblurrer = AIDeblurrer(model: model,
+                                          context: VideoProcessor.exportContext)
+            } catch {
+                throw ExportError.aiModel(
+                    error.localizedDescription
+                    + " أعد المحاولة أو أوقف مساعد إزالة الغواشة للتصدير بدونه.")
+            }
+        }
         let upscaler = aiUpscaler
+        let deblurrer = aiDeblurrer
         return try await Task.detached(priority: .userInitiated) {
             try filteredExport(settings: settings, aiUpscaler: upscaler,
+                               aiDeblurrer: deblurrer,
                                progress: progress)
         }.value
     }
@@ -222,6 +244,7 @@ enum Exporter {
 
     private static func filteredExport(settings: ExportSettings,
                                        aiUpscaler: AIUpscaler? = nil,
+                                       aiDeblurrer: AIDeblurrer? = nil,
                                        progress: @escaping @Sendable (Double) -> Void) throws -> URL {
         // بناء Composition: فيديو + صوت أصلي (مقصوص ومسرّع) + صوت خارجي.
         let source = AVURLAsset(url: settings.sourceURL)
@@ -555,6 +578,16 @@ enum Exporter {
                                             presetIntensity: settings.presetIntensity,
                                             sceneParams: sceneParams,
                                             sceneIntensity: settings.sceneIntensity)
+            // مساعد إزالة الغواشة (NAFNet) قبل AI Upscale: استعادة
+            // طبيعية بمزج محدود، بلا حدة مضافة. عند فشل إطار يبقى
+            // الأصلي المفلتر.
+            if settings.aiDeblur, let aiDeblurrer {
+                if let restored = aiDeblurrer.deblur(
+                    image, targetSize: size,
+                    strength: settings.aiDeblurStrength) {
+                    image = restored
+                }
+            }
             // AI Upscale حقيقي (Real-ESRGAN) بعد الفلاتر وتحليل
             // المشاهد: إعادة بناء تفاصيل الزوم المغوّشة، بلا أي حدة
             // إضافية بعده. عند فشل إطار يبقى الأصلي المفلتر.

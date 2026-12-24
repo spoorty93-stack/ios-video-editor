@@ -636,6 +636,37 @@ struct ContentView: View {
                     .font(.caption2).foregroundStyle(.orange)
             }
 
+            Toggle("مساعد AI إزالة الغواشة (NAFNet)", isOn: $vm.aiDeblur)
+            if vm.aiDeblur {
+                sliderRow(title: "قوة إزالة الغواشة", value: $vm.aiDeblurStrength, range: 0...1)
+                switch vm.deblurModelManager.state {
+                case .notDownloaded:
+                    Text("سيُنزَّل نموذج إزالة الغواشة أول مرة (حوالي 32MB) ويُخزَّن على جهازك.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                case .downloading(let fraction):
+                    ProgressView(value: min(max(fraction, 0), 1)) {
+                        Text(String(format: "جارٍ تنزيل نموذج إزالة الغواشة… %.0f%%",
+                                    fraction * 100))
+                            .font(.caption)
+                    }
+                    .tint(accent)
+                case .ready:
+                    Label("نموذج إزالة الغواشة جاهز على الجهاز",
+                          systemImage: "checkmark.circle.fill")
+                        .font(.caption.bold()).foregroundStyle(accent)
+                case .failed(let message):
+                    Text(message)
+                        .font(.caption2).foregroundStyle(.red)
+                    Button { vm.prepareDeblurModel() } label: {
+                        Label("إعادة محاولة تنزيل النموذج",
+                              systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Text("نموذج ثانٍ مساعد يستعيد غواشة الحركة/الزوم طبيعيًا قبل AI Upscale، بمزج محدود بقوة السلايدر فلا تُفرض حدة زائدة ولا تنعيم. تحذير: بطيء ويسخّن الجهاز، وجمعه مع AI Upscale أبطأ بكثير خصوصًا عند 60 إطارًا؛ المقاطع القصيرة و30 إطارًا أنسب. النموذج DeblurPro ‏(NAFNet width32) برخصة MIT.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+
             Toggle("حفاظ على الأصلي (نسخ دون معالجة)", isOn: $vm.preserveOriginal)
             if vm.preserveOriginal {
                 Text("ينسخ الفيديو كما هو دون فلاتر أو نص أو صوت خارجي، مع تطبيق القص فقط، للحفاظ على بيانات Dolby Vision الأصلية إن وُجدت.")

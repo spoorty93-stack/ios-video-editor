@@ -298,6 +298,7 @@ final class EditorViewModel: ObservableObject {
                 smartDolby = false
                 sceneDolby = false
                 aiUpscale = false
+                aiDeblur = false
             }
         }
     }
@@ -339,7 +340,19 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
+    /// مساعد AI إزالة الغواشة (DeblurPro/NAFNet) عند التصدير.
+    /// تفعيله يبدأ تنزيل النموذج أول مرة (حوالي 32MB).
+    @Published var aiDeblur = false {
+        didSet {
+            if aiDeblur {
+                preserveOriginal = false
+                prepareDeblurModel()
+            }
+        }
+    }
+    @Published var aiDeblurStrength: Double = 0.65
     let aiModelManager = AIUpscaleModelManager()
+    let deblurModelManager = AIDeblurModelManager()
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var exportedURL: URL?
@@ -359,6 +372,9 @@ final class EditorViewModel: ObservableObject {
         aiModelManager.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        deblurModelManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
     }
 
     /// تنزيل/تجهيز نموذج AI Upscale عند التفعيل، مع رسائل حالة عربية.
@@ -371,6 +387,20 @@ final class EditorViewModel: ObservableObject {
                 statusMessage = "نموذج AI Upscale جاهز. التصدير به أبطأ بكثير؛ المقاطع القصيرة أنسب."
             } catch {
                 statusMessage = "تعذّر تنزيل نموذج AI Upscale: \(error.localizedDescription) تحقق من الاتصال وأعد المحاولة من لوحة التصدير."
+            }
+        }
+    }
+
+    /// تنزيل/تجهيز نموذج إزالة الغواشة عند التفعيل.
+    func prepareDeblurModel() {
+        guard !deblurModelManager.isReady else { return }
+        statusMessage = "جارٍ تنزيل نموذج إزالة الغواشة (حوالي 32MB) أول مرة…"
+        Task {
+            do {
+                _ = try await deblurModelManager.ensureModel()
+                statusMessage = "نموذج إزالة الغواشة جاهز. جمعه مع AI Upscale أبطأ بكثير ويسخّن الجهاز."
+            } catch {
+                statusMessage = "تعذّر تنزيل نموذج إزالة الغواشة: \(error.localizedDescription) تحقق من الاتصال وأعد المحاولة من لوحة التصدير."
             }
         }
     }
@@ -486,23 +516,30 @@ final class EditorViewModel: ObservableObject {
             sceneIntensity: sceneIntensity,
             advancedZoomExport: advancedZoomExport,
             aiUpscale: aiUpscale,
+            aiDeblur: aiDeblur,
+            aiDeblurStrength: aiDeblurStrength,
             sourceInfo: sourceInfo
         )
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
-            : (aiUpscale
+            : (aiUpscale && aiDeblur
+               ? "جارٍ التصدير بنموذجي AI (إزالة غواشة + Upscale)… بطيء جدًا ويسخّن الجهاز، ابقَ داخل التطبيق."
+               : (aiUpscale
                ? "جارٍ التصدير بـ AI Upscale (Real-ESRGAN)… بطيء ويسخّن الجهاز، ابقَ داخل التطبيق."
+               : (aiDeblur
+               ? "جارٍ التصدير بمساعد AI إزالة الغواشة… بطيء ويسخّن الجهاز، ابقَ داخل التطبيق."
                : (advancedZoomExport
                ? "جارٍ التصدير بتوضيح الزوم الطبيعي (بدون حدة زائدة)… أبطأ من المعتاد، ابقَ داخل التطبيق."
                : (sceneDolby
                   ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… ابقَ داخل التطبيق."
                   : (smartDolby
                   ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
-                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))))
+                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))))))
         Task {
             do {
                 let url = try await Exporter.export(settings: settings,
-                                                    aiModelManager: aiModelManager) { [weak self] value in
+                                                    aiModelManager: aiModelManager,
+                                                    deblurModelManager: deblurModelManager) { [weak self] value in
                     Task { @MainActor in self?.exportProgress = value.isFinite ? min(max(value, 0), 1) : 0 }
                 }
                 exportedURL = url
