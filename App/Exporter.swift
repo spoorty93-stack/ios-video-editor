@@ -34,6 +34,9 @@ struct ExportSettings {
     /// على دقة داخلية أعلى (أبطأ). ليست نموذج ذكاء اصطناعي؛ انظر
     /// VideoProcessor.advancedZoomReconstruct.
     var advancedZoomExport: Bool = false
+    /// AI Upscale حقيقي بنموذج Real-ESRGAN General x4v3 عند التصدير
+    /// (يُنزَّل أول استخدام). أبطأ بكثير ويسخّن الجهاز؛ بلا حدة إضافية.
+    var aiUpscale: Bool = false
     var sourceInfo: SourceInfo
 }
 
@@ -42,6 +45,7 @@ enum ExportError: LocalizedError {
     case readerFailed(String)
     case writerFailed(String)
     case passthroughFailed(String)
+    case aiModel(String)
     case cancelled
 
     var errorDescription: String? {
@@ -50,6 +54,7 @@ enum ExportError: LocalizedError {
         case .readerFailed(let m): return "فشلت قراءة الفيديو: \(m)"
         case .writerFailed(let m): return "فشلت كتابة الفيديو: \(m)"
         case .passthroughFailed(let m): return "فشل التصدير بدون معالجة: \(m)"
+        case .aiModel(let m): return m
         case .cancelled: return "أُلغي التصدير."
         }
     }
@@ -115,13 +120,34 @@ enum Exporter {
 
     // MARK: - نقطة الدخول
 
+    @MainActor
     static func export(settings: ExportSettings,
+                       aiModelManager: AIUpscaleModelManager? = nil,
                        progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         if settings.preserveOriginal {
             return try await passthroughExport(settings: settings, progress: progress)
         }
+        // تجهيز نموذج AI Upscale (تنزيل أول استخدام + تجميع) قبل بدء
+        // التصدير؛ فشله يوقف التصدير برسالة واضحة ولا يكرش التطبيق.
+        var aiUpscaler: AIUpscaler?
+        if settings.aiUpscale {
+            guard let aiModelManager else {
+                throw ExportError.aiModel("نموذج AI Upscale غير مهيأ.")
+            }
+            do {
+                let model = try await aiModelManager.ensureModel()
+                aiUpscaler = AIUpscaler(model: model,
+                                        context: VideoProcessor.exportContext)
+            } catch {
+                throw ExportError.aiModel(
+                    error.localizedDescription
+                    + " أعد المحاولة أو أوقف AI Upscale للتصدير بدونه.")
+            }
+        }
+        let upscaler = aiUpscaler
         return try await Task.detached(priority: .userInitiated) {
-            try filteredExport(settings: settings, progress: progress)
+            try filteredExport(settings: settings, aiUpscaler: upscaler,
+                               progress: progress)
         }.value
     }
 
@@ -195,6 +221,7 @@ enum Exporter {
     }
 
     private static func filteredExport(settings: ExportSettings,
+                                       aiUpscaler: AIUpscaler? = nil,
                                        progress: @escaping @Sendable (Double) -> Void) throws -> URL {
         // بناء Composition: فيديو + صوت أصلي (مقصوص ومسرّع) + صوت خارجي.
         let source = AVURLAsset(url: settings.sourceURL)
@@ -528,11 +555,18 @@ enum Exporter {
                                             presetIntensity: settings.presetIntensity,
                                             sceneParams: sceneParams,
                                             sceneIntensity: settings.sceneIntensity)
-            // توضيح زوم طبيعي عند التصدير (اختياري وأبطأ): استرجاع لطيف
-            // تفاصيل على دقة داخلية أعلى. قوته من سلايدر توضيح الزوم
-            // إن حرّكه المستخدم، وإلا قوة افتراضية متوسطة-عالية.
-            // عند تفعيله يحلّ محل الحدة التعويضية الخفيفة أدناه.
-            if settings.advancedZoomExport {
+            // AI Upscale حقيقي (Real-ESRGAN) بعد الفلاتر وتحليل
+            // المشاهد: إعادة بناء تفاصيل الزوم المغوّشة، بلا أي حدة
+            // إضافية بعده. عند فشل إطار يبقى الأصلي المفلتر.
+            if settings.aiUpscale, let aiUpscaler {
+                if let upscaled = aiUpscaler.upscale(image, targetSize: size) {
+                    image = upscaled
+                }
+            } else if settings.advancedZoomExport {
+                // توضيح زوم طبيعي عند التصدير (اختياري وأبطأ): استرجاع
+                // لطيف تفاصيل على دقة داخلية أعلى. قوته من سلايدر
+                // توضيح الزوم إن حرّكه المستخدم، وإلا قوة افتراضية.
+                // عند تفعيله يحلّ محل الحدة التعويضية الخفيفة أدناه.
                 let strength = max(settings.adjustments.zoomClarify, 0.65)
                 image = VideoProcessor.advancedZoomReconstruct(image, strength: strength)
             } else if scale < 0.999 {

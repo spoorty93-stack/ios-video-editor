@@ -297,6 +297,7 @@ final class EditorViewModel: ObservableObject {
             if preserveOriginal {
                 smartDolby = false
                 sceneDolby = false
+                aiUpscale = false
             }
         }
     }
@@ -324,7 +325,21 @@ final class EditorViewModel: ObservableObject {
     }
     /// توضيح زوم طبيعي عند التصدير فقط (استرجاع لطيف بلا حدة زائدة، أبطأ وأثقل
     /// على البطارية/الحرارة). لا يؤثر في المعاينة.
-    @Published var advancedZoomExport = false
+    @Published var advancedZoomExport = false {
+        didSet { if advancedZoomExport { aiUpscale = false } }
+    }
+    /// AI Upscale حقيقي بنموذج Real-ESRGAN عند التصدير فقط.
+    /// تفعيله يبدأ تنزيل النموذج أول مرة (حوالي 2.5MB).
+    @Published var aiUpscale = false {
+        didSet {
+            if aiUpscale {
+                preserveOriginal = false
+                advancedZoomExport = false
+                prepareAIModel()
+            }
+        }
+    }
+    let aiModelManager = AIUpscaleModelManager()
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var exportedURL: URL?
@@ -341,6 +356,23 @@ final class EditorViewModel: ObservableObject {
         preview.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        aiModelManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    /// تنزيل/تجهيز نموذج AI Upscale عند التفعيل، مع رسائل حالة عربية.
+    func prepareAIModel() {
+        guard !aiModelManager.isReady else { return }
+        statusMessage = "جارٍ تنزيل نموذج AI Upscale (حوالي 2.5MB) أول مرة…"
+        Task {
+            do {
+                _ = try await aiModelManager.ensureModel()
+                statusMessage = "نموذج AI Upscale جاهز. التصدير به أبطأ بكثير؛ المقاطع القصيرة أنسب."
+            } catch {
+                statusMessage = "تعذّر تنزيل نموذج AI Upscale: \(error.localizedDescription) تحقق من الاتصال وأعد المحاولة من لوحة التصدير."
+            }
+        }
     }
 
     /// هل اختار المستخدم فلترًا/تعديلًا فعليًا؟ إن لا، المعاينة هي
@@ -453,20 +485,24 @@ final class EditorViewModel: ObservableObject {
             sceneDolby: sceneDolby,
             sceneIntensity: sceneIntensity,
             advancedZoomExport: advancedZoomExport,
+            aiUpscale: aiUpscale,
             sourceInfo: sourceInfo
         )
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
-            : (advancedZoomExport
+            : (aiUpscale
+               ? "جارٍ التصدير بـ AI Upscale (Real-ESRGAN)… بطيء ويسخّن الجهاز، ابقَ داخل التطبيق."
+               : (advancedZoomExport
                ? "جارٍ التصدير بتوضيح الزوم الطبيعي (بدون حدة زائدة)… أبطأ من المعتاد، ابقَ داخل التطبيق."
                : (sceneDolby
                   ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… ابقَ داخل التطبيق."
                   : (smartDolby
                   ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
-                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي.")))
+                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))))
         Task {
             do {
-                let url = try await Exporter.export(settings: settings) { [weak self] value in
+                let url = try await Exporter.export(settings: settings,
+                                                    aiModelManager: aiModelManager) { [weak self] value in
                     Task { @MainActor in self?.exportProgress = value.isFinite ? min(max(value, 0), 1) : 0 }
                 }
                 exportedURL = url

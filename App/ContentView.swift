@@ -606,6 +606,36 @@ struct ContentView: View {
                     .font(.caption2).foregroundStyle(.orange)
             }
 
+            Toggle("AI Upscale (Real-ESRGAN)", isOn: $vm.aiUpscale)
+            if vm.aiUpscale {
+                switch vm.aiModelManager.state {
+                case .notDownloaded:
+                    Text("سيُنزَّل نموذج الذكاء الاصطناعي أول مرة (حوالي 2.5MB) ويُخزَّن على جهازك.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                case .downloading(let fraction):
+                    ProgressView(value: min(max(fraction, 0), 1)) {
+                        Text(String(format: "جارٍ تنزيل نموذج AI Upscale… %.0f%%",
+                                    fraction * 100))
+                            .font(.caption)
+                    }
+                    .tint(accent)
+                case .ready:
+                    Label("نموذج AI Upscale جاهز على الجهاز",
+                          systemImage: "checkmark.circle.fill")
+                        .font(.caption.bold()).foregroundStyle(accent)
+                case .failed(let message):
+                    Text(message)
+                        .font(.caption2).foregroundStyle(.red)
+                    Button { vm.prepareAIModel() } label: {
+                        Label("إعادة محاولة تنزيل النموذج",
+                              systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Text("رفع دقة حقيقي بالذكاء الاصطناعي يعيد بناء تفاصيل الزوم المغوّشة، مع مساعد تحليل يقيس غواشة كل إطار ويضبط قوة المزج تلقائيًا، ودون حدة زائدة ودون تنعيم. تحذير: بطيء جدًا عند 60 إطارًا ويسخّن الجهاز ويستهلك البطارية؛ المقاطع القصيرة أنسب، و30 إطارًا أخف. النموذج Real-ESRGAN General x4v3 برخصة BSD-3-Clause.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+
             Toggle("حفاظ على الأصلي (نسخ دون معالجة)", isOn: $vm.preserveOriginal)
             if vm.preserveOriginal {
                 Text("ينسخ الفيديو كما هو دون فلاتر أو نص أو صوت خارجي، مع تطبيق القص فقط، للحفاظ على بيانات Dolby Vision الأصلية إن وُجدت.")
