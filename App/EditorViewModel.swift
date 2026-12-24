@@ -258,8 +258,10 @@ final class EditorViewModel: ObservableObject {
     @Published var audioName: String = ""
     @Published var audioVolume: Double = 0.8
     @Published var muteOriginal = false
+    /// الافتراضي لمسار المستخدم المعتاد: مصدر 4K يُصدَّر 1080p بمعدل
+    /// 60 إطارًا ثابتًا. خيارات الأصلية/720p و30/120fps تبقى متاحة.
     @Published var fps: Int = 60
-    @Published var exportQuality: ExportQuality = .original
+    @Published var exportQuality: ExportQuality = .fullHD
     @Published var preserveOriginal = false {
         didSet { if preserveOriginal { smartDolby = false } }
     }

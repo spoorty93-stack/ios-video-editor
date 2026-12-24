@@ -17,8 +17,8 @@ struct ExportSettings {
     var audioURL: URL?
     var audioVolume: Double
     var muteOriginal: Bool
-    var fps: Int
-    var exportQuality: ExportQuality = .original
+    var fps: Int = 60
+    var exportQuality: ExportQuality = .fullHD
     var preserveOriginal: Bool
     var presetIntensity: Double = 1.0
     /// معالجة ذكية بأسلوب Dolby Vision وتصدير HDR10/PQ. لا تولّد بيانات
@@ -210,9 +210,9 @@ enum Exporter {
         let safeSpeed = settings.speed.isFinite ? min(max(settings.speed, 0.1), 4) : 1
         let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / safeSpeed)
         let fps = min(max(1, settings.fps), 120)
-        // الحفاظ على الدقة الأصلية افتراضيًا (حتى 4K عند 30/60fps).
-        // الحد الوحيد عند 120fps (2560) لحماية ذاكرة أجهزة مثل
-        // iPhone 11 Pro Max من قتل النظام للتطبيق أثناء الترميز.
+        // الافتراضي 1080p60 لمصدر 4K؛ «الأصلية» خيار متاح حتى 4K
+        // عند 30/60fps. الحد الوحيد عند 120fps (2560) لحماية ذاكرة
+        // أجهزة مثل iPhone 11 Pro Max من قتل النظام للتطبيق.
         var maxSide = settings.exportQuality.maxSide
         if fps > 60 { maxSide = min(maxSide, 2560) }
         let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect,
@@ -235,16 +235,29 @@ enum Exporter {
         let writerPixelFormat: OSType = isHDR
             ? kCVPixelFormatType_64RGBAHalf
             : kCVPixelFormatType_32BGRA
-        // تصغير عند فك الترميز نفسه: لا نستلم إطارات 4K كاملة في الذاكرة
-        // ثم نصغّرها. الأبعاد هنا قبل تطبيق اتجاه المصدر، لذا تُبدَّل عند الدوران.
+        // جودة التصغير (المسار المعتاد: مصدر 4K ← إخراج 1080p60):
+        // لا نطلب من القارئ التصغير مباشرة إلى حجم الإخراج، لأن مصغّر
+        // فك الترميز أقل جودة من Lanczos. بدلًا من ذلك نقرأ بإفراط
+        // عيّنة (supersampling): حتى 2560 للضلع الطويل، ثم يُصغَّر
+        // الإطار إلى الإخراج بـ Lanczos في process(). هذا قريب جدًا من
+        // جودة التصغير من الإطار 4K الكامل، لكن بذاكرة أقل بكثير
+        // (إطار BGRA ‏2560×1440 ≈ 15MB مقابل 33MB لـ4K) فلا يعرّض
+        // iPhone 11 Pro Max لقتل النظام، خاصة مع autoreleasepool لكل
+        // إطار وإيقاف المعاينة أثناء التصدير.
+        // الأبعاد هنا قبل تطبيق اتجاه المصدر، لذا تُبدَّل عند الدوران.
+        let outputLongest = max(size.width, size.height)
+        // إفراط عيّنة 4/3 حتى سقف 2560؛ وعند إخراج كبير أصلًا (الأصلية
+        // 4K) نقرأ بالحجم الكامل دون أي تصغير عند فك الترميز.
+        let readerMaxSide = outputLongest >= 2560
+            ? outputLongest
+            : min(2560, outputLongest * 4 / 3)
         let orientedReaderSize = renderSize(source: settings.sourceInfo,
-                                            aspect: .original, maxSide: maxSide)
+                                            aspect: .original, maxSide: readerMaxSide)
         let rotated = abs(transformBox.b) > 0.5 || abs(transformBox.c) > 0.5
         let rawReaderWidth = Int(rotated ? orientedReaderSize.height : orientedReaderSize.width)
         let rawReaderHeight = Int(rotated ? orientedReaderSize.width : orientedReaderSize.height)
-        // لا تصغير عند فك الترميز إلا إذا كانت دقة الإخراج أصغر فعلًا من
-        // المصدر؛ التصغير غير الضروري كان يفقد الوضوح. وعند الحاجة إليه
-        // يوفّر ذاكرة كبيرة مقارنة باستلام إطارات 4K كاملة.
+        // لا تصغير عند فك الترميز إلا إذا كانت دقة القراءة أصغر فعلًا من
+        // المصدر؛ التصغير غير الضروري يفقد الوضوح.
         var readerSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat,
             kCVPixelBufferMetalCompatibilityKey as String: true
@@ -285,10 +298,11 @@ enum Exporter {
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = false
 
-        // بتريت عالٍ قريب من الأصل: ~0.14 بت/بكسل/إطار HEVC
-        // (1080p60 ≈ 17Mbps، ‏4K30 ≈ 35Mbps، ‏4K60 ≈ 60Mbps كحد أقصى).
+        // بتريت عالٍ قريب من الأصل: ~0.15 بت/بكسل/إطار HEVC
+        // (1080p60 ≈ 18.7Mbps ضمن نطاق 16-20 المطلوب، ‏4K30 ≈ 37Mbps،
+        // ‏4K60 ≈ 60Mbps كحد أقصى).
         let bitrate = Int(min(60_000_000, max(8_000_000,
-            Double(size.width * size.height) * Double(fps) * 0.14)))
+            Double(size.width * size.height) * Double(fps) * 0.15)))
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
@@ -479,6 +493,15 @@ enum Exporter {
                                             smartDolby: settings.smartDolby,
                                             dolbyIntensity: settings.dolbyIntensity,
                                             presetIntensity: settings.presetIntensity)
+            // حدة تعويضية خفيفة بعد تصغير Lanczos (مثل 4K ← 1080p)
+            // لاستعادة وضوح الحواف دون هالات؛ لا تُطبَّق عند الإخراج
+            // بالحجم الكامل حتى لا تُضخَّم حدة الفلاتر.
+            if scale < 0.999 {
+                image = image.applyingFilter("CIUnsharpMask", parameters: [
+                    kCIInputRadiusKey: 1.2,
+                    kCIInputIntensityKey: 0.22
+                ]).cropped(to: renderRect)
+            }
             if let title {
                 image = title.composited(over: image).cropped(to: renderRect)
             }
