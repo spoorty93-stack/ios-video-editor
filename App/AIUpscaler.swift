@@ -384,7 +384,7 @@ final class AIUpscaler: @unchecked Sendable {
     }
 
     /// دمج مربع مخرج 1024×1024 بوزن متدرج عند الحواف المتداخلة.
-    private static func blend(tile: [Float], into accum: inout [Float],
+    private static func blend(tile tileData: [Float], into accum: inout [Float],
                               weights: inout [Float],
                               outW: Int, outH: Int,
                               originX: Int, originY: Int) {
@@ -407,9 +407,9 @@ final class AIUpscaler: @unchecked Sendable {
                 let gi = gy * outW + gx
                 weights[gi] += w
                 let ti = (y * o + x) * 3
-                accum[gi * 3] += tile[ti] * w
-                accum[gi * 3 + 1] += tile[ti + 1] * w
-                accum[gi * 3 + 2] += tile[ti + 2] * w
+                accum[gi * 3] += tileData[ti] * w
+                accum[gi * 3 + 1] += tileData[ti + 1] * w
+                accum[gi * 3 + 2] += tileData[ti + 2] * w
             }
         }
     }
