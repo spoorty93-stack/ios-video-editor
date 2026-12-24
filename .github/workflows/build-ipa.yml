@@ -44,6 +44,48 @@ jobs:
           print("icon bytes", len(png))
           PY
 
+      - name: Download bundled AI models
+        run: |
+          set -euo pipefail
+          # نموذجا AI مضمّنان داخل الـIPA: يُنزَّلان هنا من مصدريهما
+          # الرسميين على Hugging Face مع تحقق الحجم وبصمة SHA-256،
+          # إلى App/Models قبل xcodegen، فيجمّعهما Xcode إلى
+          # .mlmodelc داخل حزمة التطبيق ولا يحتاج المستخدم إنترنت.
+          ESRGAN_BASE="https://huggingface.co/singletonstudio/RealESRGAN-General-x4v3-CoreML/resolve/main/RealESRGANGeneralX4v3.mlpackage"
+          ESRGAN_DIR="App/Models/RealESRGANGeneralX4v3.mlpackage/Data/com.apple.CoreML"
+          mkdir -p "$ESRGAN_DIR/weights"
+          curl -fL --retry 3 -o "App/Models/RealESRGANGeneralX4v3.mlpackage/Manifest.json" \
+            "$ESRGAN_BASE/Manifest.json"
+          curl -fL --retry 3 -o "$ESRGAN_DIR/model.mlmodel" \
+            "$ESRGAN_BASE/Data/com.apple.CoreML/model.mlmodel"
+          curl -fL --retry 3 -o "$ESRGAN_DIR/weights/weight.bin" \
+            "$ESRGAN_BASE/Data/com.apple.CoreML/weights/weight.bin"
+          [ "$(stat -f%z "App/Models/RealESRGANGeneralX4v3.mlpackage/Manifest.json")" = "617" ]
+          [ "$(stat -f%z "$ESRGAN_DIR/model.mlmodel")" = "57937" ]
+          [ "$(stat -f%z "$ESRGAN_DIR/weights/weight.bin")" = "2437344" ]
+          echo "6beee0d2bf8aaa4f16a0b1ae9cade1ce6d82cdf7eaa45d8ae7d353ae684755b6  $ESRGAN_DIR/model.mlmodel" | shasum -a 256 -c -
+          echo "7a6088b2ee537938f380b9049fae2b85dad57b251d047ab8f5afd256417838ec  $ESRGAN_DIR/weights/weight.bin" | shasum -a 256 -c -
+
+          DEBLUR_AAR="/tmp/DeblurPro.mlpackage.aar"
+          curl -fL --retry 3 -o "$DEBLUR_AAR" \
+            "https://huggingface.co/taipham1803/rustpdf-models/resolve/main/deblur-pro/DeblurPro.mlpackage.aar"
+          [ "$(stat -f%z "$DEBLUR_AAR")" = "31976466" ]
+          echo "49739c0b0a04a79d90f705b3f82ce231faf81ab8b082184a2c5aa6d683614724  $DEBLUR_AAR" | shasum -a 256 -c -
+          rm -rf /tmp/deblur-extract
+          mkdir -p /tmp/deblur-extract
+          aa extract -i "$DEBLUR_AAR" -d /tmp/deblur-extract
+          DEBLUR_PKG=$(find /tmp/deblur-extract -maxdepth 4 -name "*.mlpackage" -type d | head -n 1)
+          if [ -z "$DEBLUR_PKG" ]; then
+            echo "ERROR: DeblurPro .mlpackage not found inside archive"
+            find /tmp/deblur-extract | head -n 30
+            exit 1
+          fi
+          rm -rf "App/Models/DeblurPro.mlpackage"
+          cp -R "$DEBLUR_PKG" "App/Models/DeblurPro.mlpackage"
+          echo "Bundled AI models:"
+          du -sh App/Models/* 
+          find App/Models -type f | sort
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -83,6 +125,15 @@ jobs:
           fi
           ls -lh unsigned.ipa
           unzip -l unsigned.ipa | head -n 30
+          # التأكد أن نموذجي AI داخل الـIPA فعلًا (مجمّعين .mlmodelc)
+          for MODEL in RealESRGANGeneralX4v3 DeblurPro; do
+            if ! unzip -l unsigned.ipa | grep -q "$MODEL.mlmodelc/"; then
+              echo "ERROR: bundled AI model $MODEL.mlmodelc missing from IPA"
+              unzip -l unsigned.ipa | grep -iE "mlmodelc|mlpackage" || true
+              exit 1
+            fi
+            echo "Bundled model present: $MODEL.mlmodelc"
+          done
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
