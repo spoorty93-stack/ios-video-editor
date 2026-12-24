@@ -19,6 +19,10 @@ struct ExportSettings {
     var muteOriginal: Bool
     var fps: Int
     var preserveOriginal: Bool
+    /// معالجة ذكية بأسلوب Dolby Vision وتصدير HDR10/PQ. لا تولّد بيانات
+    /// Dolby Vision ديناميكية حقيقية (غير متاحة عبر AVFoundation).
+    var smartDolby: Bool = false
+    var dolbyIntensity: Double = 0.7
     var sourceInfo: SourceInfo
 }
 
@@ -48,7 +52,8 @@ enum Exporter {
         let asset = AVURLAsset(url: url)
         var info = SourceInfo()
         if let duration = try? await asset.load(.duration) {
-            info.duration = CMTimeGetSeconds(duration)
+            let seconds = CMTimeGetSeconds(duration)
+            info.duration = seconds.isFinite ? max(0, seconds) : 0
         }
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let track = tracks.first else { return info }
@@ -58,7 +63,7 @@ enum Exporter {
             info.width = Int(abs(oriented.width).rounded())
             info.height = Int(abs(oriented.height).rounded())
         }
-        if let rate = try? await track.load(.nominalFrameRate) {
+        if let rate = try? await track.load(.nominalFrameRate), rate.isFinite {
             info.fps = Double(rate)
         }
         if let descriptions = try? await track.load(.formatDescriptions),
@@ -124,8 +129,10 @@ enum Exporter {
         let outURL = outputURL(extension: "mov")
         session.outputURL = outURL
         session.outputFileType = .mov
-        let start = CMTime(seconds: max(0, settings.trimStart), preferredTimescale: 600)
-        let end = CMTime(seconds: max(settings.trimStart + 0.1, settings.trimEnd), preferredTimescale: 600)
+        let safeStart = settings.trimStart.isFinite ? max(0, settings.trimStart) : 0
+        let safeEnd = settings.trimEnd.isFinite ? max(safeStart + 0.1, settings.trimEnd) : safeStart + 0.1
+        let start = CMTime(seconds: safeStart, preferredTimescale: 600)
+        let end = CMTime(seconds: safeEnd, preferredTimescale: 600)
         session.timeRange = CMTimeRange(start: start, end: end)
         session.shouldOptimizeForNetworkUse = false
 
@@ -157,10 +164,9 @@ enum Exporter {
 
     /// حجم الإخراج: يحافظ على أبعاد المصدر (بحد أقصى 3840 للضلع الطويل)،
     /// ويقصّ من المنتصف لنسب الأبعاد المطلوبة. الأبعاد زوجية دائمًا لمتطلبات HEVC.
-    private static func renderSize(source: SourceInfo, aspect: AspectChoice) -> CGSize {
+    private static func renderSize(source: SourceInfo, aspect: AspectChoice, maxSide: CGFloat = 3840) -> CGSize {
         var w = CGFloat(max(2, source.width))
         var h = CGFloat(max(2, source.height))
-        let maxSide: CGFloat = 3840
         let scale = min(1, maxSide / max(w, h))
         w *= scale; h *= scale
         if let ratio = aspect.ratio {
@@ -199,10 +205,14 @@ enum Exporter {
         if let buildError { throw buildError }
         guard let composition = compositionBox else { throw ExportError.noVideoTrack }
 
-        let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / max(0.1, settings.speed))
-        let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect)
-        let fps = max(1, settings.fps)
-        let isHDR = settings.sourceInfo.isHDR
+        let safeSpeed = settings.speed.isFinite ? min(max(settings.speed, 0.1), 4) : 1
+        let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / safeSpeed)
+        let fps = min(max(1, settings.fps), 120)
+        // 120fps بدقة 4K يفشل/يستنزف الذاكرة على كثير من الأجهزة؛ حدّ آمن.
+        let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect,
+                              maxSide: fps > 60 ? 2560 : 3840)
+        // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
+        let isHDR = settings.smartDolby || settings.sourceInfo.isHDR
 
         // القارئ
         let reader = try AVAssetReader(asset: composition)
@@ -211,11 +221,14 @@ enum Exporter {
         guard let videoTrack = composition.tracks(withMediaType: .video).first else {
             throw ExportError.noVideoTrack
         }
-        let pixelFormat: OSType = isHDR
+        // قراءة BGRA دائمًا: طلب 64RGBAHalf من القارئ يفشل مع مصادر
+        // Dolby Vision/HDR على بعض الأجهزة. التحويل إلى 10-bit يتم عند الكتابة.
+        let readerPixelFormat: OSType = kCVPixelFormatType_32BGRA
+        let writerPixelFormat: OSType = isHDR
             ? kCVPixelFormatType_64RGBAHalf
             : kCVPixelFormatType_32BGRA
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat
+            kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw ExportError.readerFailed("تعذّرت إضافة مخرج الفيديو.") }
@@ -265,7 +278,7 @@ enum Exporter {
             AVVideoCompressionPropertiesKey: compression
         ]
         if isHDR {
-            let transfer = settings.sourceInfo.transferFunction == "HLG"
+            let transfer = (!settings.smartDolby && settings.sourceInfo.transferFunction == "HLG")
                 ? AVVideoTransferFunction_ITU_R_2100_HLG
                 : AVVideoTransferFunction_SMPTE_ST_2084_PQ
             videoSettings[AVVideoColorPropertiesKey] = [
@@ -284,7 +297,7 @@ enum Exporter {
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                kCVPixelBufferPixelFormatTypeKey as String: writerPixelFormat,
                 kCVPixelBufferWidthKey as String: Int(size.width),
                 kCVPixelBufferHeightKey as String: Int(size.height)
             ])
@@ -318,9 +331,12 @@ enum Exporter {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 while let sample = audioOutput.copyNextSampleBuffer() {
+                    // لا تنتظر للأبد إن فشل الكاتب (تعليق يقتله النظام ككراش).
                     while !audioInput.isReadyForMoreMediaData {
+                        if writer.status == .failed || writer.status == .cancelled { break }
                         Thread.sleep(forTimeInterval: 0.005)
                     }
+                    if writer.status == .failed || writer.status == .cancelled { break }
                     if !audioInput.append(sample) { break }
                 }
                 audioInput.markAsFinished()
@@ -331,7 +347,10 @@ enum Exporter {
         // الفيديو: إعادة أخذ عينات زمنية لإنتاج CFR ثابت (تكرار/حذف عند الحاجة).
         let title = VideoProcessor.titleImage(text: settings.title, size: size)
         let renderRect = CGRect(origin: .zero, size: size)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace: CGColorSpace = isHDR
+            ? (CGColorSpace(name: CGColorSpace.itur_2100_PQ) ?? CGColorSpaceCreateDeviceRGB())
+            : CGColorSpaceCreateDeviceRGB()
+        let maxFrames = Int64(outputDuration * Double(fps)) + Int64(fps)
         let frameStep = 1.0 / Double(fps)
         var nextOutTime = 0.0
         var lastImage: CIImage?
@@ -339,13 +358,27 @@ enum Exporter {
         var frameIndex: Int64 = 0
 
         func appendFrame(_ image: CIImage, at seconds: Double) {
-            guard let pool = adaptor.pixelBufferPool else { return }
+            guard frameIndex < maxFrames else { return }
             var buffer: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            if let pool = adaptor.pixelBufferPool {
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            }
+            if buffer == nil {
+                // الـ pool قد يكون nil في البداية؛ أنشئ بفرًا مباشرة بدل إسقاط الإطار.
+                let attrs: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: writerPixelFormat,
+                    kCVPixelBufferWidthKey as String: Int(size.width),
+                    kCVPixelBufferHeightKey as String: Int(size.height),
+                    kCVPixelBufferMetalCompatibilityKey as String: true
+                ]
+                CVPixelBufferCreate(nil, Int(size.width), Int(size.height),
+                                    writerPixelFormat, attrs as CFDictionary, &buffer)
+            }
             guard let pixelBuffer = buffer else { return }
             VideoProcessor.ciContext.render(image, to: pixelBuffer,
                                             bounds: renderRect, colorSpace: colorSpace)
             while !videoInput.isReadyForMoreMediaData {
+                if writer.status == .failed || writer.status == .cancelled { return }
                 Thread.sleep(forTimeInterval: 0.005)
             }
             // زمن عرض عقلاني دقيق: إطار رقم n عند n/fps تمامًا (CFR حقيقي).
@@ -362,6 +395,8 @@ enum Exporter {
         func process(_ sample: CMSampleBuffer) -> CIImage? {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
             var image = CIImage(cvPixelBuffer: pixelBuffer)
+            guard image.extent.width.isFinite, image.extent.height.isFinite,
+                  image.extent.width > 0, image.extent.height > 0 else { return nil }
             // تطبيق تحويل اتجاه المصدر (مهم لفيديوهات آيفون العمودية).
             if transformBox != .identity {
                 image = image.transformed(by: transformBox)
@@ -379,7 +414,10 @@ enum Exporter {
             let dy = (size.height - image.extent.height) / 2 - image.extent.origin.y
             image = image.transformed(by: CGAffineTransform(translationX: dx, y: dy))
             image = image.cropped(to: renderRect)
-            image = VideoProcessor.filtered(image, preset: settings.preset, adj: settings.adjustments)
+            image = VideoProcessor.filtered(image, preset: settings.preset,
+                                            adj: settings.adjustments,
+                                            smartDolby: settings.smartDolby,
+                                            dolbyIntensity: settings.dolbyIntensity)
             if let title {
                 image = title.composited(over: image).cropped(to: renderRect)
             }
@@ -387,7 +425,9 @@ enum Exporter {
         }
 
         while let sample = videoOutput.copyNextSampleBuffer() {
+            if writer.status == .failed || writer.status == .cancelled { break }
             let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+            guard pts.isFinite, pts >= 0 else { continue }
             guard let image = process(sample) else { continue }
             // املأ الفجوات بتكرار الإطار السابق حتى زمن هذا الإطار.
             while nextOutTime < pts - frameStep * 0.5, let last = lastImage {
@@ -428,11 +468,16 @@ enum Exporter {
                                          source: AVURLAsset) async throws
         -> (AVMutableComposition, AVMutableAudioMix?, CGAffineTransform) {
         let composition = AVMutableComposition()
-        let trimStart = max(0, settings.trimStart)
-        let trimDuration = max(0.1, settings.trimEnd - trimStart)
+        let sourceDuration = CMTimeGetSeconds(try await source.load(.duration))
+        let maxEnd = sourceDuration.isFinite && sourceDuration > 0 ? sourceDuration : settings.trimEnd
+        let trimStart = min(max(0, settings.trimStart.isFinite ? settings.trimStart : 0),
+                            max(0, maxEnd - 0.1))
+        let trimEnd = min(max(trimStart + 0.1, settings.trimEnd.isFinite ? settings.trimEnd : maxEnd),
+                          maxEnd)
+        let trimDuration = max(0.1, trimEnd - trimStart)
         let range = CMTimeRange(start: CMTime(seconds: trimStart, preferredTimescale: 600),
                                 duration: CMTime(seconds: trimDuration, preferredTimescale: 600))
-        let outputDuration = trimDuration / max(0.1, settings.speed)
+        let outputDuration = trimDuration / (settings.speed.isFinite ? min(max(settings.speed, 0.1), 4) : 1)
 
         guard let sourceVideo = try await source.loadTracks(withMediaType: .video).first,
               let compVideo = composition.addMutableTrack(withMediaType: .video,
@@ -470,7 +515,7 @@ enum Exporter {
                let compExt = composition.addMutableTrack(withMediaType: .audio,
                                                          preferredTrackID: kCMPersistentTrackID_Invalid) {
                 let extDuration = CMTimeGetSeconds(try await audioAsset.load(.duration))
-                if extDuration > 0.05 {
+                if extDuration.isFinite, extDuration > 0.05 {
                     var inserted = 0.0
                     while inserted < outputDuration - 0.01 {
                         let chunk = min(extDuration, outputDuration - inserted)

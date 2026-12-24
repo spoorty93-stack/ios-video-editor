@@ -25,7 +25,16 @@ enum VideoProcessor {
         return filter.outputImage ?? image
     }
 
-    static func filtered(_ input: CIImage, preset: ColorPreset, adj: Adjustments) -> CIImage {
+    /// - Parameter smartDolby: معالجة ذكية بأسلوب Dolby Vision (توسيع مدى ديناميكي
+    ///   ورفع ظلال وحماية إضاءات). لا تولّد بيانات Dolby Vision ديناميكية حقيقية؛
+    ///   التصدير عندها يكون HDR10/PQ (انظر Exporter).
+    /// - Parameter dolbyIntensity: قوة المعالجة الذكية 0...1.
+    static func filtered(_ input: CIImage, preset: ColorPreset, adj: Adjustments,
+                         smartDolby: Bool = false, dolbyIntensity: Double = 0.7) -> CIImage {
+        // حماية من امتدادات فارغة/لانهائية قد تُسقط التصيير.
+        let inputExtent = input.extent
+        guard inputExtent.width.isFinite, inputExtent.height.isFinite,
+              inputExtent.width > 0, inputExtent.height > 0 else { return input }
         var image = input
 
         // 1) تقليل التشويش أولًا حتى لا تُضخّم الحدةُ التشويش.
@@ -95,13 +104,50 @@ enum VideoProcessor {
             ])
         }
 
-        return image
+        // 8) معالجة Dolby Vision الذكية: منحنى إضاءة يرفع الظلال ويحمي
+        //    الإضاءات العالية، مع تعزيز مدروس للتشبع والحيوية، لمحاكاة
+        //    «التصوير الذكي» واسع المدى الديناميكي.
+        if smartDolby {
+            let i = clamp(dolbyIntensity, 0, 1)
+            if i > 0.01 {
+                // منحنى S ناعم: رفع الأسود/الظلال وضغط القمم.
+                image = apply("CIToneCurve", to: image, [
+                    "inputPoint0": CIVector(x: 0, y: 0.02 * i),
+                    "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.10 * i),
+                    "inputPoint2": CIVector(x: 0.5, y: 0.5 + 0.04 * i),
+                    "inputPoint3": CIVector(x: 0.75, y: 0.75 - 0.03 * i),
+                    "inputPoint4": CIVector(x: 1, y: 1 - 0.04 * i)
+                ])
+                image = apply("CIHighlightShadowAdjust", to: image, [
+                    "inputShadowAmount": 0.45 * i,
+                    "inputHighlightAmount": 1.0 - 0.35 * i,
+                    "inputRadius": 0.0
+                ])
+                image = apply("CIExposureAdjust", to: image, [
+                    kCIInputEVKey: 0.18 * i
+                ])
+                image = apply("CIVibrance", to: image, [
+                    "inputAmount": 0.30 * i
+                ])
+                image = apply("CIColorControls", to: image, [
+                    kCIInputSaturationKey: 1.0 + 0.10 * i,
+                    kCIInputContrastKey: 1.0 + 0.05 * i,
+                    kCIInputBrightnessKey: 0.0
+                ])
+            }
+        }
+
+        // بعض الفلاتر توسّع الامتداد (أو تجعله لانهائيًا)؛ القصّ لامتداد
+        // الإدخال يمنع تصييرًا ضخمًا/فاشلًا في المعاينة والتصدير.
+        return image.cropped(to: inputExtent)
     }
 
     /// تصيير عنوان نصي كصورة شفافة بحجم الإطار ليُدمج فوق الفيديو عند التصدير.
     static func titleImage(text: String, size: CGSize) -> CIImage? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, size.width > 10, size.height > 10 else { return nil }
+        guard !trimmed.isEmpty, size.width.isFinite, size.height.isFinite,
+              size.width > 10, size.height > 10,
+              size.width <= 4096, size.height <= 4096 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = false

@@ -38,14 +38,23 @@ final class PreviewController: ObservableObject {
     private var transform: CGAffineTransform = .identity
     var preset: ColorPreset = ColorPreset.all[0]
     var adjustments = Adjustments()
+    var smartDolby = false
+    var dolbyIntensity: Double = 0.7
+    private var lastPublishedSecond: Double = -1
+    private var loadGeneration = 0
 
     func load(url: URL) async {
+        loadGeneration += 1
+        let generation = loadGeneration
         stop()
+        transform = .identity
+        lastPublishedSecond = -1
         let asset = AVURLAsset(url: url)
         if let track = try? await asset.loadTracks(withMediaType: .video).first,
            let t = try? await track.load(.preferredTransform) {
             transform = t
         }
+        guard generation == loadGeneration else { return }
         let item = AVPlayerItem(asset: asset)
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
@@ -68,15 +77,26 @@ final class PreviewController: ObservableObject {
             player.pause()
             isPlaying = false
         } else {
+            // إن كان عند النهاية، أعد من البداية بدل البقاء عالقًا.
+            if let item = player.currentItem {
+                let end = CMTimeGetSeconds(item.duration)
+                let now = CMTimeGetSeconds(player.currentTime())
+                if end.isFinite, now.isFinite, end > 0, now >= end - 0.05 {
+                    player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+                }
+            }
             player.play()
             isPlaying = true
         }
     }
 
     func seek(to seconds: Double) {
-        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                     toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = seconds
+        guard seconds.isFinite else { return }
+        let target = max(0, seconds)
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                     toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        currentTime = target
+        lastPublishedSecond = target
     }
 
     func refreshFrame() {
@@ -93,7 +113,13 @@ final class PreviewController: ObservableObject {
 
     @objc private func tick() {
         guard let player else { return }
-        currentTime = CMTimeGetSeconds(player.currentTime())
+        // currentTime قد يكون indefinite (NaN) قبل الجاهزية؛ نشر NaN إلى
+        // Slider في SwiftUI سبب معروف للانهيار، لذا نتحقق ونخفف النشر.
+        let seconds = CMTimeGetSeconds(player.currentTime())
+        if seconds.isFinite, abs(seconds - lastPublishedSecond) > 0.05 {
+            lastPublishedSecond = seconds
+            currentTime = max(0, seconds)
+        }
         if player.timeControlStatus == .paused, isPlaying {
             isPlaying = false
         }
@@ -106,6 +132,8 @@ final class PreviewController: ObservableObject {
         guard force || output.hasNewPixelBuffer(forItemTime: time) else { return }
         guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
         var image = CIImage(cvPixelBuffer: buffer)
+        guard image.extent.width.isFinite, image.extent.height.isFinite,
+              image.extent.width > 0, image.extent.height > 0 else { return }
         if transform != .identity {
             image = image.transformed(by: transform)
         }
@@ -119,7 +147,11 @@ final class PreviewController: ObservableObject {
             let s = maxWidth / image.extent.width
             image = image.transformed(by: CGAffineTransform(scaleX: s, y: s))
         }
-        image = VideoProcessor.filtered(image, preset: preset, adj: adjustments)
+        image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
+                                        smartDolby: smartDolby,
+                                        dolbyIntensity: dolbyIntensity)
+        guard image.extent.width.isFinite, image.extent.height.isFinite,
+              image.extent.width > 0, image.extent.height > 0 else { return }
         if let cg = VideoProcessor.ciContext.createCGImage(image, from: image.extent) {
             frame = UIImage(cgImage: cg)
         }
@@ -155,7 +187,19 @@ final class EditorViewModel: ObservableObject {
     @Published var audioVolume: Double = 0.8
     @Published var muteOriginal = false
     @Published var fps: Int = 60
-    @Published var preserveOriginal = false
+    @Published var preserveOriginal = false {
+        didSet { if preserveOriginal { smartDolby = false } }
+    }
+    /// معالجة ذكية بأسلوب Dolby Vision + تصدير HDR10/PQ (ليست بيانات DV أصلية).
+    @Published var smartDolby = false {
+        didSet {
+            if smartDolby { preserveOriginal = false }
+            syncPreview()
+        }
+    }
+    @Published var dolbyIntensity: Double = 0.7 {
+        didSet { syncPreview() }
+    }
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var exportedURL: URL?
@@ -164,6 +208,7 @@ final class EditorViewModel: ObservableObject {
 
     let preview = PreviewController()
     private var cancellables = Set<AnyCancellable>()
+    private var loadGeneration = 0
 
     init() {
         // تمرير تغييرات المعاينة إلى الواجهة حتى تتحدث الإطارات أثناء التشغيل.
@@ -175,19 +220,31 @@ final class EditorViewModel: ObservableObject {
     private func syncPreview() {
         preview.preset = preset
         preview.adjustments = adjustments
+        preview.smartDolby = smartDolby
+        preview.dolbyIntensity = dolbyIntensity
         preview.refreshFrame()
     }
 
     func loadVideo(url: URL) {
+        loadGeneration += 1
+        let generation = loadGeneration
         sourceURL = url
         exportedURL = nil
         statusMessage = "جارٍ فحص الفيديو…"
         Task {
             let info = await Exporter.inspect(url: url)
+            // تجاهل نتيجة تحميل سابق إن اختار المستخدم فيديو آخر أثناء الفحص.
+            guard generation == loadGeneration else { return }
+            guard info.width > 0, info.height > 0, info.duration.isFinite, info.duration > 0 else {
+                sourceURL = nil
+                statusMessage = "تعذّر قراءة هذا الفيديو أو أنه بلا مسار صورة صالح."
+                return
+            }
             sourceInfo = info
             trimStart = 0
             trimEnd = max(0.1, info.duration)
             await preview.load(url: url)
+            guard generation == loadGeneration else { return }
             syncPreview()
             statusMessage = "تم تحميل الفيديو. عدّل ثم صدّر."
         }
@@ -232,15 +289,19 @@ final class EditorViewModel: ObservableObject {
             muteOriginal: muteOriginal,
             fps: fps,
             preserveOriginal: preserveOriginal,
+            smartDolby: smartDolby,
+            dolbyIntensity: dolbyIntensity,
             sourceInfo: sourceInfo
         )
         statusMessage = preserveOriginal
-            ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision…"
-            : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."
+            ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
+            : (smartDolby
+               ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
+               : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي.")
         Task {
             do {
                 let url = try await Exporter.export(settings: settings) { [weak self] value in
-                    Task { @MainActor in self?.exportProgress = value }
+                    Task { @MainActor in self?.exportProgress = value.isFinite ? min(max(value, 0), 1) : 0 }
                 }
                 exportedURL = url
                 let sizeMB = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
@@ -250,6 +311,11 @@ final class EditorViewModel: ObservableObject {
                 statusMessage = "فشل التصدير: \(error.localizedDescription)"
             }
             isExporting = false
+            // أعد تشغيل المعاينة التي أُوقفت قبل التصدير.
+            if let sourceURL {
+                await preview.load(url: sourceURL)
+                syncPreview()
+            }
         }
     }
 
