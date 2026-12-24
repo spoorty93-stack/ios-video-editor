@@ -312,10 +312,8 @@ final class EditorViewModel: ObservableObject {
             }
             isExporting = false
             // أعد تشغيل المعاينة التي أُوقفت قبل التصدير.
-            if let sourceURL {
-                await preview.load(url: sourceURL)
-                syncPreview()
-            }
+            await preview.load(url: sourceURL)
+            syncPreview()
         }
     }
 
