@@ -44,6 +44,7 @@ final class PreviewController: ObservableObject {
     private var transform: CGAffineTransform = .identity
     private var transformLoaded = false
     var preset: ColorPreset = ColorPreset.all[0]
+    var presetIntensity: Double = 1.0
     var adjustments = Adjustments()
     var smartDolby = false
     var dolbyIntensity: Double = 0.7
@@ -165,8 +166,8 @@ final class PreviewController: ObservableObject {
         }
         let now = CACurrentMediaTime()
         let wantsFrame = isPlaying || frame == nil || now < needsFrameUntil
-        // حدّ تصيير الفلاتر إلى ~24 إطارًا/ثانية لتخفيف عبء المعالج والذاكرة.
-        if wantsFrame, now - lastRenderHostTime >= 1.0 / 24.0 {
+        // حدّ تصيير الفلاتر إلى ~30 إطارًا/ثانية لتخفيف عبء المعالج والذاكرة.
+        if wantsFrame, now - lastRenderHostTime >= 1.0 / 30.0 {
             renderCurrentFrame(force: frame == nil || now < needsFrameUntil)
         }
     }
@@ -189,23 +190,15 @@ final class PreviewController: ObservableObject {
             var image = CIImage(cvPixelBuffer: buffer)
             guard image.extent.width.isFinite, image.extent.height.isFinite,
                   image.extent.width > 0, image.extent.height > 0 else { return }
-            if transform != .identity {
-                image = image.transformed(by: transform)
-            }
-            if image.extent.origin != .zero {
-                image = image.transformed(by: CGAffineTransform(
-                    translationX: -image.extent.origin.x, y: -image.extent.origin.y))
-            }
-            // تصغير للمعاينة: حد أقصى 720 للضلع الطويل (عمودي وأفقي).
-            let maxSide: CGFloat = 720
-            let longest = max(image.extent.width, image.extent.height)
-            if longest > maxSide {
-                let scale = maxSide / longest
-                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            }
+            // اتجاه صحيح: preferredTransform بإحداثيات Y لأسفل وCIImage
+            // بـ Y لأعلى؛ التطبيق المباشر كان يقلب الفيديو رأسًا على عقب.
+            image = VideoProcessor.oriented(image, preferredTransform: transform)
+            // معاينة أوضح: حتى 1080 للضلع الطويل بتصغير Lanczos عالي الجودة.
+            image = VideoProcessor.downscaled(image, maxSide: 1080)
             image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
                                             smartDolby: smartDolby,
-                                            dolbyIntensity: dolbyIntensity)
+                                            dolbyIntensity: dolbyIntensity,
+                                            presetIntensity: presetIntensity)
             guard image.extent.width.isFinite, image.extent.height.isFinite,
                   image.extent.width > 0, image.extent.height > 0 else { return }
             if let cg = VideoProcessor.ciContext.createCGImage(
@@ -250,6 +243,9 @@ final class EditorViewModel: ObservableObject {
     @Published var preset: ColorPreset = ColorPreset.all[0] {
         didSet { syncPreview() }
     }
+    @Published var presetIntensity: Double = 1.0 {
+        didSet { syncPreview() }
+    }
     @Published var adjustments = Adjustments() {
         didSet { syncPreview() }
     }
@@ -263,7 +259,7 @@ final class EditorViewModel: ObservableObject {
     @Published var audioVolume: Double = 0.8
     @Published var muteOriginal = false
     @Published var fps: Int = 60
-    @Published var exportQuality: ExportQuality = .fullHD
+    @Published var exportQuality: ExportQuality = .original
     @Published var preserveOriginal = false {
         didSet { if preserveOriginal { smartDolby = false } }
     }
@@ -280,6 +276,7 @@ final class EditorViewModel: ObservableObject {
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var exportedURL: URL?
+    @Published var savedToPhotos = false
     @Published var statusMessage: String = "اختر فيديو من الصور أو الملفات للبدء."
     @Published var showShare = false
 
@@ -296,10 +293,29 @@ final class EditorViewModel: ObservableObject {
 
     private func syncPreview() {
         preview.preset = preset
+        preview.presetIntensity = presetIntensity
         preview.adjustments = adjustments
         preview.smartDolby = smartDolby
         preview.dolbyIntensity = dolbyIntensity
         preview.refreshFrame()
+    }
+
+    /// وصف دقة الإخراج المتوقعة لعرضه في لوحة التصدير.
+    var exportResolutionText: String {
+        guard sourceInfo.width > 0, sourceInfo.height > 0 else { return "" }
+        var maxSide = exportQuality.maxSide
+        if fps > 60 { maxSide = min(maxSide, 2560) }
+        var w = CGFloat(sourceInfo.width)
+        var h = CGFloat(sourceInfo.height)
+        let scale = min(1, maxSide / max(w, h))
+        w *= scale; h *= scale
+        if let ratio = aspect.ratio {
+            if w / h > ratio { w = h * ratio } else { h = w / ratio }
+        }
+        let label = exportQuality == .original && scale >= 1 && aspect == .original
+            ? "الدقة الأصلية كاملة"
+            : "دقة الإخراج"
+        return "\(label): \(Int(w.rounded()))×\(Int(h.rounded())) • \(fps) fps ثابت"
     }
 
     func loadVideo(url: URL) {
@@ -307,6 +323,7 @@ final class EditorViewModel: ObservableObject {
         let generation = loadGeneration
         sourceURL = url
         exportedURL = nil
+        savedToPhotos = false
         statusMessage = "جارٍ فحص الفيديو…"
         Task {
             let info = await Exporter.inspect(url: url)
@@ -351,6 +368,7 @@ final class EditorViewModel: ObservableObject {
         isExporting = true
         exportProgress = 0
         exportedURL = nil
+        savedToPhotos = false
         preview.stopForExport()
         let settings = ExportSettings(
             sourceURL: sourceURL,
@@ -367,6 +385,7 @@ final class EditorViewModel: ObservableObject {
             fps: fps,
             exportQuality: exportQuality,
             preserveOriginal: preserveOriginal,
+            presetIntensity: presetIntensity,
             smartDolby: smartDolby,
             dolbyIntensity: dolbyIntensity,
             sourceInfo: sourceInfo
@@ -383,8 +402,10 @@ final class EditorViewModel: ObservableObject {
                 }
                 exportedURL = url
                 let sizeMB = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                statusMessage = String(format: "اكتمل التصدير (%.1f MB). احفظه في الصور أو شاركه.",
+                // حفظ تلقائي مباشر في الصور دون زر إضافي.
+                statusMessage = String(format: "اكتمل التصدير (%.1f MB). جارٍ الحفظ في الصور…",
                                        Double(sizeMB) / 1_048_576.0)
+                await saveExportedToPhotos(url: url, sizeMB: sizeMB)
             } catch {
                 statusMessage = "فشل التصدير: \(error.localizedDescription)"
             }
@@ -395,22 +416,32 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    /// حفظ تلقائي بعد التصدير. عند رفض الإذن تبقى المشاركة متاحة
+    /// ويظهر زر إعادة محاولة الحفظ في الواجهة.
+    private func saveExportedToPhotos(url: URL, sizeMB: Int) async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            savedToPhotos = false
+            statusMessage = String(format: "اكتمل التصدير (%.1f MB) لكن لا توجد صلاحية حفظ في الصور. شاركه أو فعّل الصلاحية ثم أعد الحفظ.",
+                                   Double(sizeMB) / 1_048_576.0)
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            }
+            savedToPhotos = true
+            statusMessage = String(format: "اكتمل التصدير وحُفظ في الصور مباشرة (%.1f MB) ✅",
+                                   Double(sizeMB) / 1_048_576.0)
+        } catch {
+            savedToPhotos = false
+            statusMessage = "اكتمل التصدير لكن تعذّر الحفظ في الصور: \(error.localizedDescription)"
+        }
+    }
+
     func saveToPhotos() {
         guard let exportedURL else { return }
-        Task {
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                statusMessage = "لا توجد صلاحية للوصول إلى الصور."
-                return
-            }
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: exportedURL)
-                }
-                statusMessage = "حُفظ الفيديو في مكتبة الصور."
-            } catch {
-                statusMessage = "تعذّر الحفظ في الصور: \(error.localizedDescription)"
-            }
-        }
+        let sizeMB = (try? FileManager.default.attributesOfItem(atPath: exportedURL.path)[.size] as? Int) ?? 0
+        Task { await saveExportedToPhotos(url: exportedURL, sizeMB: sizeMB) }
     }
 }

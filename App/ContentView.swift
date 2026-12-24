@@ -451,6 +451,7 @@ struct ContentView: View {
                     }
                 }
             }
+            sliderRow(title: "قوة الفلتر", value: $vm.presetIntensity, range: 0...1)
             sliderRow(title: "حدة إضافية", value: $vm.adjustments.sharpness, range: 0...1)
             sliderRow(title: "إزالة ضبابية", value: $vm.adjustments.dehaze, range: 0...1)
             sliderRow(title: "تباين دقيق", value: $vm.adjustments.microContrast, range: 0...1)
@@ -497,8 +498,12 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            Text("1080p هو الخيار الآمن والمُوصى به. «الأصلية» أثقل على الذاكرة وقد تُحدّ تلقائيًا عند 60/120 إطارًا لتجنب الانهيار.")
+            Text("«الأصلية» تحافظ على دقة الفيديو كاملة (حتى 4K) وهي الافتراضية. عند 120 إطارًا تُحدّ الدقة تلقائيًا لحماية الذاكرة. اختر 1080p أو 720p لملف أصغر وتصدير أسرع.")
                 .font(.caption2).foregroundStyle(.secondary)
+            if !vm.exportResolutionText.isEmpty {
+                Text(vm.exportResolutionText)
+                    .font(.caption.bold()).foregroundStyle(accent)
+            }
 
             Text("معدل الإطارات الثابت").font(.subheadline)
             Picker("معدل الإطارات الثابت", selection: $vm.fps) {
@@ -531,8 +536,10 @@ struct ContentView: View {
                 .tint(accent)
             }
 
+            Text("بعد اكتمال التصدير يُحفظ الفيديو في الصور تلقائيًا.")
+                .font(.caption2).foregroundStyle(.secondary)
             Button { vm.export() } label: {
-                Label("تصدير الفيديو", systemImage: "film.stack")
+                Label("تصدير وحفظ في الصور", systemImage: "film.stack")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -543,12 +550,18 @@ struct ContentView: View {
             .disabled(vm.isExporting)
 
             if vm.exportedURL != nil {
+                if vm.savedToPhotos {
+                    Label("حُفظ في الصور ✅", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.bold()).foregroundStyle(accent)
+                }
                 HStack(spacing: 12) {
-                    Button { vm.saveToPhotos() } label: {
-                        Label("حفظ في الصور", systemImage: "photo.badge.plus")
-                            .frame(maxWidth: .infinity)
+                    if !vm.savedToPhotos {
+                        Button { vm.saveToPhotos() } label: {
+                            Label("إعادة محاولة الحفظ", systemImage: "photo.badge.plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                     Button { vm.showShare = true } label: {
                         Label("مشاركة", systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity)

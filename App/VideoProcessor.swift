@@ -37,17 +37,64 @@ enum VideoProcessor {
         return filter.outputImage ?? image
     }
 
+    /// تطبيق اتجاه المصدر (preferredTransform) على CIImage بشكل صحيح.
+    ///
+    /// preferredTransform معرّف بإحداثيات AVFoundation/UIKit حيث Y لأسفل،
+    /// بينما CIImage إحداثياتها Y لأعلى. تطبيق التحويل مباشرة على CIImage
+    /// يقلب الفيديو العمودي رأسًا على عقب (وهو ما حدث في المعاينة المفلترة
+    /// والتصدير)، بينما AVPlayerLayer يطبّقه صحيحًا. الحل اقتران التحويل
+    /// بانعكاس Y: ‏T' = F · T · F حيث F = scale(1,-1)، أي قلب إشارتي
+    /// b و c و ty، ثم تطبيع الأصل إلى صفر.
+    static func oriented(_ image: CIImage, preferredTransform t: CGAffineTransform) -> CIImage {
+        guard t != .identity else { return image }
+        let ciTransform = CGAffineTransform(a: t.a, b: -t.b, c: -t.c, d: t.d,
+                                            tx: t.tx, ty: -t.ty)
+        var result = image.transformed(by: ciTransform)
+        if result.extent.origin != .zero {
+            result = result.transformed(by: CGAffineTransform(
+                translationX: -result.extent.origin.x,
+                y: -result.extent.origin.y))
+        }
+        return result
+    }
+
+    /// تصغير عالي الجودة بـ Lanczos (أوضح من التحويل الأفيني) عند الحاجة فقط.
+    static func downscaled(_ image: CIImage, maxSide: CGFloat) -> CIImage {
+        let longest = max(image.extent.width, image.extent.height)
+        guard longest > maxSide, longest.isFinite, maxSide > 0 else { return image }
+        let scale = maxSide / longest
+        return apply("CILanczosScaleTransform", to: image, [
+            kCIInputScaleKey: scale,
+            kCIInputAspectRatioKey: 1.0
+        ]).cropped(to: CGRect(x: 0, y: 0,
+                              width: (image.extent.width * scale).rounded(),
+                              height: (image.extent.height * scale).rounded()))
+    }
+
     /// - Parameter smartDolby: معالجة ذكية بأسلوب Dolby Vision (توسيع مدى ديناميكي
     ///   ورفع ظلال وحماية إضاءات). لا تولّد بيانات Dolby Vision ديناميكية حقيقية؛
     ///   التصدير عندها يكون HDR10/PQ (انظر Exporter).
     /// - Parameter dolbyIntensity: قوة المعالجة الذكية 0...1.
     static func filtered(_ input: CIImage, preset: ColorPreset, adj: Adjustments,
-                         smartDolby: Bool = false, dolbyIntensity: Double = 0.7) -> CIImage {
+                         smartDolby: Bool = false, dolbyIntensity: Double = 0.7,
+                         presetIntensity: Double = 1.0) -> CIImage {
         // حماية من امتدادات فارغة/لانهائية قد تُسقط التصيير.
         let inputExtent = input.extent
         guard inputExtent.width.isFinite, inputExtent.height.isFinite,
               inputExtent.width > 0, inputExtent.height > 0 else { return input }
         var image = input
+        // مزج الفلتر مع الأصل حسب قوة الفلتر (0 = بلا أثر، 1 = كامل).
+        let pi = clamp(presetIntensity, 0, 1)
+        func mix(_ neutral: Double, _ value: Double) -> Double {
+            neutral + (value - neutral) * pi
+        }
+        let pSaturation = mix(1, preset.saturation)
+        let pContrast = mix(1, preset.contrast)
+        let pBrightness = mix(0, preset.brightness)
+        let pTemperature = preset.temperature * pi
+        let pVibrance = preset.vibrance * pi
+        let pSharpness = preset.sharpness * pi
+        let pDehaze = preset.dehaze * pi
 
         // 1) تقليل التشويش أولًا حتى لا تُضخّم الحدةُ التشويش.
         if adj.denoise > 0.01 {
@@ -58,7 +105,7 @@ enum VideoProcessor {
         }
 
         // 2) حرارة اللون: قيمة موجبة = أدفأ.
-        let temp = clamp(preset.temperature + adj.temperature, -1, 1)
+        let temp = clamp(pTemperature + adj.temperature, -1, 1)
         if abs(temp) > 0.01 {
             let neutral = 6500.0 - temp * 1800.0
             image = apply("CITemperatureAndTint", to: image, [
@@ -68,7 +115,7 @@ enum VideoProcessor {
         }
 
         // 3) إزالة ضبابية تقريبية: رفع التباين العام وخفض السواد قليلًا ورفع التشبع.
-        let dehaze = clamp(preset.dehaze + adj.dehaze, 0, 1.5)
+        let dehaze = clamp(pDehaze + adj.dehaze, 0, 1.5)
         if dehaze > 0.01 {
             image = apply("CIColorControls", to: image, [
                 kCIInputContrastKey: 1.0 + dehaze * 0.16,
@@ -79,20 +126,34 @@ enum VideoProcessor {
 
         // 4) ألوان البريسيت + تشبع المستخدم.
         image = apply("CIColorControls", to: image, [
-            kCIInputSaturationKey: clamp(preset.saturation * adj.saturation, 0, 2),
-            kCIInputContrastKey: clamp(preset.contrast, 0.5, 1.6),
-            kCIInputBrightnessKey: clamp(preset.brightness, -0.3, 0.3)
+            kCIInputSaturationKey: clamp(pSaturation * adj.saturation, 0, 2),
+            kCIInputContrastKey: clamp(pContrast, 0.5, 1.6),
+            kCIInputBrightnessKey: clamp(pBrightness, -0.3, 0.3)
         ])
 
-        if abs(preset.vibrance) > 0.01 {
-            image = apply("CIVibrance", to: image, ["inputAmount": clamp(preset.vibrance, -1, 1)])
+        if abs(pVibrance) > 0.01 {
+            image = apply("CIVibrance", to: image, ["inputAmount": clamp(pVibrance, -1, 1)])
         }
 
-        // 5) ظلال وإضاءات.
-        if abs(adj.shadows) > 0.01 || abs(adj.highlights) > 0.01 {
+        // 5) ظلال وإضاءات (الفلتر + تعديل المستخدم).
+        let totalShadows = clamp(preset.shadows * pi + adj.shadows, -1, 1)
+        let totalHighlights = clamp(preset.highlights * pi + adj.highlights, -1, 1)
+        if abs(totalShadows) > 0.01 || abs(totalHighlights) > 0.01 {
             image = apply("CIHighlightShadowAdjust", to: image, [
-                "inputShadowAmount": clamp(adj.shadows, -1, 1),
-                "inputHighlightAmount": clamp(1.0 + adj.highlights, 0, 2)
+                "inputShadowAmount": totalShadows,
+                "inputHighlightAmount": clamp(1.0 + totalHighlights, 0, 2)
+            ])
+        }
+
+        // 5ب) Fade سينمائي: رفع نقطة السواد.
+        let fade = clamp(preset.fade * pi, 0, 1)
+        if fade > 0.01 {
+            image = apply("CIToneCurve", to: image, [
+                "inputPoint0": CIVector(x: 0, y: 0.10 * fade),
+                "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.04 * fade),
+                "inputPoint2": CIVector(x: 0.5, y: 0.5),
+                "inputPoint3": CIVector(x: 0.75, y: 0.75),
+                "inputPoint4": CIVector(x: 1, y: 1)
             ])
         }
 
@@ -105,7 +166,7 @@ enum VideoProcessor {
         }
 
         // 7) حدة ذكية أخيرًا، بشدة معتدلة لتجنب الهالات.
-        let sharp = clamp(preset.sharpness + adj.sharpness, 0, 1.6)
+        let sharp = clamp(pSharpness + adj.sharpness + 0.12, 0, 1.6)
         if sharp > 0.01 {
             image = apply("CISharpenLuminance", to: image, [
                 kCIInputSharpnessKey: clamp(sharp * 0.8, 0, 1.2)
@@ -146,7 +207,37 @@ enum VideoProcessor {
                     kCIInputContrastKey: 1.0 + 0.05 * i,
                     kCIInputBrightnessKey: 0.0
                 ])
+                // تباين موضعي (وضوح) واسع وخفيف يعطي إحساس المدى الديناميكي
+                // دون هالات، ثم حدة أخيرة خفيفة تعوّض إعادة الترميز.
+                image = apply("CIUnsharpMask", to: image, [
+                    kCIInputRadiusKey: 12.0,
+                    kCIInputIntensityKey: 0.30 * i
+                ])
+                image = apply("CISharpenLuminance", to: image, [
+                    kCIInputSharpnessKey: 0.35 * i
+                ])
             }
+        }
+
+        // 9) فينييت وحبيبات فيلم حسب الفلتر.
+        let vignette = clamp(preset.vignette * pi, 0, 1)
+        if vignette > 0.01 {
+            image = apply("CIVignette", to: image, [
+                kCIInputIntensityKey: vignette * 1.1,
+                kCIInputRadiusKey: 1.6
+            ])
+        }
+        let grain = clamp(preset.grain * pi, 0, 1)
+        if grain > 0.01, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
+            var noiseImage = noise.cropped(to: inputExtent)
+            noiseImage = apply("CIColorMonochrome", to: noiseImage, [
+                kCIInputColorKey: CIColor(red: 0.5, green: 0.5, blue: 0.5),
+                kCIInputIntensityKey: 1.0
+            ])
+            noiseImage = apply("CIColorMatrix", to: noiseImage, [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: grain * 0.10)
+            ])
+            image = noiseImage.composited(over: image)
         }
 
         // بعض الفلاتر توسّع الامتداد (أو تجعله لانهائيًا)؛ القصّ لامتداد

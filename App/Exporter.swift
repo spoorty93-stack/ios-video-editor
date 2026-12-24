@@ -18,8 +18,9 @@ struct ExportSettings {
     var audioVolume: Double
     var muteOriginal: Bool
     var fps: Int
-    var exportQuality: ExportQuality = .fullHD
+    var exportQuality: ExportQuality = .original
     var preserveOriginal: Bool
+    var presetIntensity: Double = 1.0
     /// معالجة ذكية بأسلوب Dolby Vision وتصدير HDR10/PQ. لا تولّد بيانات
     /// Dolby Vision ديناميكية حقيقية (غير متاحة عبر AVFoundation).
     var smartDolby: Bool = false
@@ -209,11 +210,11 @@ enum Exporter {
         let safeSpeed = settings.speed.isFinite ? min(max(settings.speed, 0.1), 4) : 1
         let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / safeSpeed)
         let fps = min(max(1, settings.fps), 120)
-        // حدود ذاكرة آمنة لجهاز بذاكرة محدودة (iPhone 11 Pro Max):
-        // الافتراضي 1080p، والأصلية 4K عند 30fps فقط، وتُحدّ عند 60/120.
+        // الحفاظ على الدقة الأصلية افتراضيًا (حتى 4K عند 30/60fps).
+        // الحد الوحيد عند 120fps (2560) لحماية ذاكرة أجهزة مثل
+        // iPhone 11 Pro Max من قتل النظام للتطبيق أثناء الترميز.
         var maxSide = settings.exportQuality.maxSide
-        if fps > 60 { maxSide = min(maxSide, 1920) }
-        else if fps > 30 { maxSide = min(maxSide, 2560) }
+        if fps > 60 { maxSide = min(maxSide, 2560) }
         let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect,
                               maxSide: maxSide)
         // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
@@ -229,8 +230,8 @@ enum Exporter {
         // قراءة BGRA دائمًا: طلب 64RGBAHalf من القارئ يفشل مع مصادر
         // Dolby Vision/HDR على بعض الأجهزة. التحويل إلى 10-bit يتم عند الكتابة.
         let readerPixelFormat: OSType = kCVPixelFormatType_32BGRA
-        // 64RGBAHalf فقط لمسار HDR وبعد حدّ الدقة أعلاه (1080p افتراضيًا)،
-        // فحجم الإطار الواحد محدود ولا يستنزف الذاكرة كما في 4K.
+        // 64RGBAHalf فقط لمسار HDR؛ مع autoreleasepool لكل إطار يبقى
+        // استهلاك الذاكرة محدودًا حتى عند الدقة الأصلية.
         let writerPixelFormat: OSType = isHDR
             ? kCVPixelFormatType_64RGBAHalf
             : kCVPixelFormatType_32BGRA
@@ -241,12 +242,20 @@ enum Exporter {
         let rotated = abs(transformBox.b) > 0.5 || abs(transformBox.c) > 0.5
         let rawReaderWidth = Int(rotated ? orientedReaderSize.height : orientedReaderSize.width)
         let rawReaderHeight = Int(rotated ? orientedReaderSize.width : orientedReaderSize.height)
-        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+        // لا تصغير عند فك الترميز إلا إذا كانت دقة الإخراج أصغر فعلًا من
+        // المصدر؛ التصغير غير الضروري كان يفقد الوضوح. وعند الحاجة إليه
+        // يوفّر ذاكرة كبيرة مقارنة باستلام إطارات 4K كاملة.
+        var readerSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat,
-            kCVPixelBufferWidthKey as String: max(2, rawReaderWidth),
-            kCVPixelBufferHeightKey as String: max(2, rawReaderHeight),
             kCVPixelBufferMetalCompatibilityKey as String: true
-        ])
+        ]
+        let sourceLongest = max(settings.sourceInfo.width, settings.sourceInfo.height)
+        if max(orientedReaderSize.width, orientedReaderSize.height) < CGFloat(sourceLongest) - 1 {
+            readerSettings[kCVPixelBufferWidthKey as String] = max(2, rawReaderWidth)
+            readerSettings[kCVPixelBufferHeightKey as String] = max(2, rawReaderHeight)
+        }
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack,
+                                                   outputSettings: readerSettings)
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw ExportError.readerFailed("تعذّرت إضافة مخرج الفيديو.") }
         reader.add(videoOutput)
@@ -276,8 +285,10 @@ enum Exporter {
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = false
 
-        let bitrate = Int(min(35_000_000, max(4_000_000,
-            Double(size.width * size.height) * Double(fps) * 0.08)))
+        // بتريت عالٍ قريب من الأصل: ~0.14 بت/بكسل/إطار HEVC
+        // (1080p60 ≈ 17Mbps، ‏4K30 ≈ 35Mbps، ‏4K60 ≈ 60Mbps كحد أقصى).
+        let bitrate = Int(min(60_000_000, max(8_000_000,
+            Double(size.width * size.height) * Double(fps) * 0.14)))
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
@@ -409,7 +420,7 @@ enum Exporter {
                                     writerPixelFormat, attrs as CFDictionary, &buffer)
             }
             guard let pixelBuffer = buffer else {
-                throw ExportError.writerFailed("تعذّر تخصيص إطار للإخراج (ذاكرة غير كافية؟ جرّب دقة 1080p أو 720p).")
+                throw ExportError.writerFailed("تعذّر تخصيص إطار للإخراج (ذاكرة غير كافية؟ جرّب دقة 1080p).")
             }
             VideoProcessor.exportContext.render(image, to: pixelBuffer,
                                                 bounds: renderRect, colorSpace: colorSpace)
@@ -429,7 +440,7 @@ enum Exporter {
             frameIndex += 1
             guard adaptor.append(pixelBuffer, withPresentationTime: time) else {
                 throw ExportError.writerFailed(writer.error?.localizedDescription
-                    ?? "رفض الكاتب إطارًا. جرّب دقة 1080p أو 720p.")
+                    ?? "رفض الكاتب إطارًا. جرّب دقة 1080p.")
             }
             let p = min(1, seconds / outputDuration)
             if p - lastProgress > 0.02 {
@@ -443,19 +454,22 @@ enum Exporter {
             var image = CIImage(cvPixelBuffer: pixelBuffer)
             guard image.extent.width.isFinite, image.extent.height.isFinite,
                   image.extent.width > 0, image.extent.height > 0 else { return nil }
-            // تطبيق تحويل اتجاه المصدر (مهم لفيديوهات آيفون العمودية).
-            if transformBox != .identity {
-                image = image.transformed(by: transformBox)
-            }
-            if image.extent.origin != .zero {
-                image = image.transformed(by: CGAffineTransform(
-                    translationX: -image.extent.origin.x,
-                    y: -image.extent.origin.y))
-            }
+            // اتجاه صحيح لكل اتجاهات تصوير الآيفون: preferredTransform
+            // بإحداثيات Y لأسفل، وتطبيقه مباشرة على CIImage (Y لأعلى)
+            // كان يقلب الناتج. oriented() يقترنه بانعكاس Y.
+            image = VideoProcessor.oriented(image, preferredTransform: transformBox)
             // ملء الإطار مع قصّ من المنتصف لنسبة الأبعاد المطلوبة.
+            // التصغير بـ Lanczos عالي الجودة للحفاظ على الوضوح.
             let scale = max(size.width / image.extent.width,
                             size.height / image.extent.height)
-            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            if scale < 0.999 {
+                image = image.applyingFilter("CILanczosScaleTransform", parameters: [
+                    kCIInputScaleKey: scale,
+                    kCIInputAspectRatioKey: 1.0
+                ])
+            } else if abs(scale - 1) > 0.001 {
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
             let dx = (size.width - image.extent.width) / 2 - image.extent.origin.x
             let dy = (size.height - image.extent.height) / 2 - image.extent.origin.y
             image = image.transformed(by: CGAffineTransform(translationX: dx, y: dy))
@@ -463,7 +477,8 @@ enum Exporter {
             image = VideoProcessor.filtered(image, preset: settings.preset,
                                             adj: settings.adjustments,
                                             smartDolby: settings.smartDolby,
-                                            dolbyIntensity: settings.dolbyIntensity)
+                                            dolbyIntensity: settings.dolbyIntensity,
+                                            presetIntensity: settings.presetIntensity)
             if let title {
                 image = title.composited(over: image).cropped(to: renderRect)
             }

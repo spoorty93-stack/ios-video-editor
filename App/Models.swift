@@ -30,14 +30,30 @@ struct ColorPreset: Identifiable, Equatable {
     let vibrance: Double
     let sharpness: Double
     let dehaze: Double
+    var fade: Double = 0       // 0...1 رفع السواد (طابع فيلم)
+    var vignette: Double = 0   // 0...1 تعتيم الحواف
+    var grain: Double = 0      // 0...1 حبيبات فيلم
+    var shadows: Double = 0    // -1...1
+    var highlights: Double = 0 // -1...1
 
     static let all: [ColorPreset] = [
-        ColorPreset(id: "authentic", name: "أصيل", saturation: 0.92, contrast: 1.08, brightness: -0.01, temperature: 0.08, vibrance: 0.05, sharpness: 0.45, dehaze: 0.35),
+        ColorPreset(id: "none", name: "بدون فلتر", saturation: 1.00, contrast: 1.00, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.18, dehaze: 0.00),
+        ColorPreset(id: "authentic", name: "أصيل", saturation: 0.92, contrast: 1.10, brightness: -0.01, temperature: 0.06, vibrance: 0.04, sharpness: 0.50, dehaze: 0.35, vignette: 0.25),
+        ColorPreset(id: "vivid-pro", name: "حيوي احترافي", saturation: 1.16, contrast: 1.12, brightness: 0.01, temperature: 0.03, vibrance: 0.38, sharpness: 0.60, dehaze: 0.50),
         ColorPreset(id: "vivid", name: "حيوي", saturation: 1.18, contrast: 1.10, brightness: 0.01, temperature: 0.04, vibrance: 0.35, sharpness: 0.55, dehaze: 0.45),
-        ColorPreset(id: "cinematic", name: "سينمائي", saturation: 0.85, contrast: 1.14, brightness: -0.02, temperature: -0.06, vibrance: 0.02, sharpness: 0.35, dehaze: 0.25),
-        ColorPreset(id: "night", name: "ليلي", saturation: 1.02, contrast: 1.06, brightness: 0.03, temperature: -0.10, vibrance: 0.12, sharpness: 0.40, dehaze: 0.55),
-        ColorPreset(id: "portrait", name: "بورتريه", saturation: 0.98, contrast: 1.03, brightness: 0.02, temperature: 0.10, vibrance: 0.08, sharpness: 0.25, dehaze: 0.15),
-        ColorPreset(id: "natural", name: "طبيعي", saturation: 1.00, contrast: 1.00, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.30, dehaze: 0.10)
+        ColorPreset(id: "cinematic", name: "سينمائي", saturation: 0.84, contrast: 1.16, brightness: -0.02, temperature: -0.05, vibrance: 0.02, sharpness: 0.38, dehaze: 0.25, fade: 0.18, vignette: 0.45, grain: 0.25, shadows: 0.10, highlights: -0.15),
+        ColorPreset(id: "teal-orange", name: "أزرق وبرتقالي", saturation: 1.05, contrast: 1.14, brightness: 0.00, temperature: -0.14, vibrance: 0.22, sharpness: 0.45, dehaze: 0.35, vignette: 0.35, shadows: 0.08, highlights: -0.10),
+        ColorPreset(id: "portrait", name: "بورتريه وبشرة", saturation: 0.97, contrast: 1.02, brightness: 0.025, temperature: 0.10, vibrance: 0.06, sharpness: 0.22, dehaze: 0.12, fade: 0.10, shadows: 0.18, highlights: -0.12),
+        ColorPreset(id: "soft", name: "ناعم حالم", saturation: 0.94, contrast: 0.98, brightness: 0.035, temperature: 0.08, vibrance: 0.05, sharpness: 0.15, dehaze: 0.05, fade: 0.30, shadows: 0.22, highlights: -0.18),
+        ColorPreset(id: "nature", name: "طبيعة", saturation: 1.14, contrast: 1.10, brightness: 0.01, temperature: -0.03, vibrance: 0.42, sharpness: 0.60, dehaze: 0.55),
+        ColorPreset(id: "travel", name: "سفر", saturation: 1.12, contrast: 1.08, brightness: 0.02, temperature: 0.02, vibrance: 0.34, sharpness: 0.55, dehaze: 0.60),
+        ColorPreset(id: "food", name: "طعام", saturation: 1.15, contrast: 1.07, brightness: 0.02, temperature: 0.14, vibrance: 0.30, sharpness: 0.55, dehaze: 0.30),
+        ColorPreset(id: "warm", name: "غروب دافئ", saturation: 1.10, contrast: 1.06, brightness: 0.015, temperature: 0.32, vibrance: 0.25, sharpness: 0.40, dehaze: 0.25, fade: 0.12, vignette: 0.30),
+        ColorPreset(id: "cool", name: "بارد", saturation: 0.96, contrast: 1.08, brightness: 0.01, temperature: -0.30, vibrance: 0.10, sharpness: 0.45, dehaze: 0.40),
+        ColorPreset(id: "night", name: "ليلي", saturation: 1.04, contrast: 1.08, brightness: 0.035, temperature: -0.10, vibrance: 0.14, sharpness: 0.42, dehaze: 0.55, shadows: 0.30, highlights: -0.25),
+        ColorPreset(id: "vintage", name: "فينتاج", saturation: 0.82, contrast: 1.02, brightness: 0.02, temperature: 0.20, vibrance: -0.05, sharpness: 0.25, dehaze: 0.05, fade: 0.45, vignette: 0.50, grain: 0.55),
+        ColorPreset(id: "mono", name: "أبيض وأسود", saturation: 0.00, contrast: 1.18, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.50, dehaze: 0.35, fade: 0.10, vignette: 0.40, grain: 0.30),
+        ColorPreset(id: "natural", name: "طبيعي", saturation: 1.00, contrast: 1.00, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.32, dehaze: 0.10)
     ]
 }
 
@@ -50,7 +66,7 @@ struct Adjustments: Equatable {
     var temperature: Double = 0.0    // -1...1
     var shadows: Double = 0.0        // -1...1
     var highlights: Double = 0.0     // -1...1
-    var denoise: Double = 0.25       // 0...1
+    var denoise: Double = 0.10       // 0...1
 }
 
 enum AspectChoice: String, CaseIterable, Identifiable {
@@ -88,12 +104,12 @@ struct Template: Identifiable {
     ]
 }
 
-/// دقة التصدير المفلتر. الافتراضي 1080p آمن للذاكرة على أجهزة مثل
-/// iPhone 11 Pro Max؛ الأصلية متاحة بحذر وبحدود حسب معدل الإطارات.
+/// دقة التصدير المفلتر. الافتراضي الحفاظ على الدقة الأصلية، مع حدود
+/// ذكية حسب معدل الإطارات فقط عند الضرورة لحماية الذاكرة.
 enum ExportQuality: String, CaseIterable, Identifiable {
-    case hd720 = "720p"
-    case fullHD = "1080p"
     case original = "الأصلية"
+    case fullHD = "1080p"
+    case hd720 = "720p"
     var id: String { rawValue }
     var maxSide: CGFloat {
         switch self {
