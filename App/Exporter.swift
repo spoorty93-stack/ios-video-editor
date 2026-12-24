@@ -312,7 +312,7 @@ enum Exporter {
             // وسم ألوان SDR صريح 709 حتى لا يغسل المشغّل التباين
             // بافتراض مصفوفة/نطاق خاطئين فيُقرأ كغشاوة.
             videoSettings[AVVideoColorPropertiesKey] = [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709,
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ]
