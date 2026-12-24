@@ -67,6 +67,9 @@ struct Adjustments: Equatable {
     var shadows: Double = 0.0        // -1...1
     var highlights: Double = 0.0     // -1...1
     var denoise: Double = 0.0       // 0...1
+    /// توضيح غواشة الزوم الرقمي 0...1. افتراضي صفر: المعاينة أصلية
+    /// كما هي، ولا يظهر أثره إلا إذا حرّكه المستخدم بنفسه.
+    var zoomClarify: Double = 0.0
 }
 
 enum AspectChoice: String, CaseIterable, Identifiable {

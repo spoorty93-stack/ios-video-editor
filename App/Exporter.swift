@@ -25,6 +25,10 @@ struct ExportSettings {
     /// Dolby Vision ديناميكية حقيقية (غير متاحة عبر AVFoundation).
     var smartDolby: Bool = false
     var dolbyIntensity: Double = 0.7
+    /// توضيح متقدم عند التصدير: إعادة بناء تفاصيل متعددة المقاييس
+    /// على دقة داخلية أعلى (أبطأ). ليست نموذج ذكاء اصطناعي؛ انظر
+    /// VideoProcessor.advancedZoomReconstruct.
+    var advancedZoomExport: Bool = false
     var sourceInfo: SourceInfo
 }
 
@@ -503,10 +507,17 @@ enum Exporter {
                                             smartDolby: settings.smartDolby,
                                             dolbyIntensity: settings.dolbyIntensity,
                                             presetIntensity: settings.presetIntensity)
-            // حدة تعويضية خفيفة بعد تصغير Lanczos (مثل 4K ← 1080p)
-            // لاستعادة وضوح الحواف دون هالات؛ لا تُطبَّق عند الإخراج
-            // بالحجم الكامل حتى لا تُضخَّم حدة الفلاتر.
-            if scale < 0.999 {
+            // توضيح متقدم عند التصدير (اختياري وأبطأ): إعادة بناء
+            // تفاصيل على دقة داخلية أعلى. قوته من سلايدر توضيح الزوم
+            // إن حرّكه المستخدم، وإلا قوة افتراضية متوسطة-عالية.
+            // عند تفعيله يحلّ محل الحدة التعويضية الخفيفة أدناه.
+            if settings.advancedZoomExport {
+                let strength = max(settings.adjustments.zoomClarify, 0.65)
+                image = VideoProcessor.advancedZoomReconstruct(image, strength: strength)
+            } else if scale < 0.999 {
+                // حدة تعويضية خفيفة بعد تصغير Lanczos (مثل 4K ← 1080p)
+                // لاستعادة وضوح الحواف دون هالات؛ لا تُطبَّق عند الإخراج
+                // بالحجم الكامل حتى لا تُضخَّم حدة الفلاتر.
                 image = image.applyingFilter("CIUnsharpMask", parameters: [
                     kCIInputRadiusKey: 1.0,
                     kCIInputIntensityKey: 0.25

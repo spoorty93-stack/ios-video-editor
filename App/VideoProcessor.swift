@@ -71,6 +71,112 @@ enum VideoProcessor {
                               height: (image.extent.height * scale).rounded()))
     }
 
+    /// سلسلة توضيح غواشة الزوم الرقمي: تستهدف فقدان الحدة والتفاصيل
+    /// الناتج عن قصّ الصورة وتكبيرها أثناء التصوير، لا التنعيم.
+    /// - تباين موضعي واسع يعيد فصل الطبقات والملمس.
+    /// - حدة متوسطة ودقيقة على الإضاءة فقط (Luminance) حتى لا تُضخَّم
+    ///   ضجيج الألوان، وبشدة مضبوطة لتقليل الهالات حول الحواف.
+    /// - إزالة ضباب خفيفة (تباين/تشبع) لأن الزوم يغسل التباين عادة.
+    /// لا يوجد أي denoise منعم هنا؛ تقليل التشويش خيار مستقل بيد المستخدم.
+    /// - Parameter radiusScale: مضاعف أنصاف الأقطار عند العمل على
+    ///   دقة داخلية أعلى (إعادة البناء المتقدمة عند التصدير).
+    static func zoomClarifyChain(_ input: CIImage, strength: Double,
+                                 radiusScale: Double = 1.0) -> CIImage {
+        let s = clamp(strength, 0, 1)
+        guard s > 0.01 else { return input }
+        let extent = input.extent
+        guard extent.width.isFinite, extent.height.isFinite,
+              extent.width > 0, extent.height > 0 else { return input }
+        var image = input
+        // 1) إزالة ضباب خفيفة: استعادة تباين وتشبع غسلهما الزوم.
+        image = apply("CIColorControls", to: image, [
+            kCIInputContrastKey: 1.0 + 0.10 * s,
+            kCIInputSaturationKey: 1.0 + 0.06 * s,
+            kCIInputBrightnessKey: -0.008 * s
+        ])
+        // 2) تباين موضعي واسع (وضوح/ملمس) بقناع غير حاد كبير وخفيف.
+        image = apply("CIUnsharpMask", to: image, [
+            kCIInputRadiusKey: 9.0 * radiusScale,
+            kCIInputIntensityKey: 0.38 * s
+        ])
+        // 3) حدة متوسطة تستعيد حواف التفاصيل المفقودة بالتكبير.
+        image = apply("CIUnsharpMask", to: image, [
+            kCIInputRadiusKey: 2.4 * radiusScale,
+            kCIInputIntensityKey: 0.65 * s
+        ])
+        // 4) حدة دقيقة على الإضاءة فقط: تفاصيل بلا تضخيم ضجيج لوني
+        //    وبهالات أقل من حدة RGB كاملة.
+        image = apply("CISharpenLuminance", to: image, [
+            kCIInputSharpnessKey: 0.55 * s
+        ])
+        return image.cropped(to: extent)
+    }
+
+    /// إعادة بناء تفاصيل متقدمة عند التصدير فقط (أبطأ، وتُسمّى في
+    /// الواجهة بصدق «توضيح متقدم» لا نموذج ذكاء اصطناعي):
+    /// تكبير Lanczos داخلي 1.5×، ثم توضيح زوم متعدد المقاييس ومرور
+    /// فكّ التفاف تقريبي (deconvolution) ثانٍ على الدقة الأعلى، ثم
+    /// تصغير Lanczos إلى دقة الإخراج وحدة أخيرة خفيفة. العمل على دقة
+    /// أعلى يجعل الحدة أنظف وبهالات أقل من التوضيح المباشر، لكنه لا
+    /// يخترع تفاصيل حقيقية لم تلتقطها الكاميرا.
+    /// - Parameter image: إطار بدقة الإخراج النهائية وأصله صفر.
+    static func advancedZoomReconstruct(_ image: CIImage, strength: Double) -> CIImage {
+        let extent = image.extent
+        guard extent.width.isFinite, extent.height.isFinite,
+              extent.width > 0, extent.height > 0 else { return image }
+        let s = clamp(strength, 0, 1)
+        guard s > 0.01 else { return image }
+        let pixels = extent.width * extent.height
+        // سقف ذاكرة/حرارة: 1.5× حتى ~2.6MP (1080p)، و1.25× للأكبر،
+        // وبلا تكبير داخلي عند 4K كاملة حتى لا يُقتل التطبيق.
+        let factor: CGFloat = pixels <= 2_600_000 ? 1.5
+            : (pixels <= 6_000_000 ? 1.25 : 1.0)
+        var work = image
+        if factor > 1.01 {
+            work = apply("CILanczosScaleTransform", to: work, [
+                kCIInputScaleKey: factor,
+                kCIInputAspectRatioKey: 1.0
+            ])
+            work = work.transformed(by: CGAffineTransform(
+                translationX: -work.extent.origin.x,
+                y: -work.extent.origin.y))
+            work = work.cropped(to: CGRect(
+                x: 0, y: 0,
+                width: (extent.width * factor).rounded(),
+                height: (extent.height * factor).rounded()))
+        }
+        work = zoomClarifyChain(work, strength: s, radiusScale: Double(factor))
+        // مرور فكّ التفاف تقريبي ثانٍ بأنصاف أقطار صغيرة على الدقة
+        // الأعلى: يعاكس انتشار الغواشة دون دفع الهالات بقوة.
+        work = apply("CIUnsharpMask", to: work, [
+            kCIInputRadiusKey: 1.3 * Double(factor),
+            kCIInputIntensityKey: 0.40 * s
+        ]).cropped(to: work.extent)
+        work = apply("CISharpenLuminance", to: work, [
+            kCIInputSharpnessKey: 0.35 * s
+        ]).cropped(to: work.extent)
+        if factor > 1.01 {
+            // تصغير Lanczos إلى أبعاد الإخراج بالضبط (لا تقريب قد
+            // يترك حافة شفافة ببكسل واحد عند القصّ النهائي).
+            let scaleX = extent.width / work.extent.width
+            let scaleY = extent.height / work.extent.height
+            work = apply("CILanczosScaleTransform", to: work, [
+                kCIInputScaleKey: scaleX,
+                kCIInputAspectRatioKey: scaleY / scaleX
+            ])
+            work = work.transformed(by: CGAffineTransform(
+                translationX: -work.extent.origin.x,
+                y: -work.extent.origin.y))
+            work = work.cropped(to: extent)
+        }
+        // حدة أخيرة خفيفة بعد التصغير لتعويض تنعيم Lanczos.
+        work = apply("CIUnsharpMask", to: work, [
+            kCIInputRadiusKey: 1.0,
+            kCIInputIntensityKey: 0.20 * s
+        ])
+        return work.cropped(to: extent)
+    }
+
     /// - Parameter smartDolby: معالجة ذكية بأسلوب Dolby Vision (توسيع مدى ديناميكي
     ///   ورفع ظلال وحماية إضاءات). لا تولّد بيانات Dolby Vision ديناميكية حقيقية؛
     ///   التصدير عندها يكون HDR10/PQ (انظر Exporter).
@@ -217,6 +323,13 @@ enum VideoProcessor {
                     kCIInputSharpnessKey: 0.35 * i
                 ])
             }
+        }
+
+        // 8ب) توضيح الزوم الذي اختاره المستخدم بنفسه (افتراضي صفر،
+        //     فلا يمسّ المعاينة الأصلية). بعد الألوان وDolby وقبل
+        //     الحبيبات حتى لا تُحدَّ الحبيبات نفسها.
+        if adj.zoomClarify > 0.01 {
+            image = zoomClarifyChain(image, strength: adj.zoomClarify)
         }
 
         // 9) فينييت وحبيبات فيلم حسب الفلتر.

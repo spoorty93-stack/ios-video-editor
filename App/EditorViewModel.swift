@@ -289,6 +289,9 @@ final class EditorViewModel: ObservableObject {
     @Published var dolbyIntensity: Double = 0.7 {
         didSet { syncPreview() }
     }
+    /// توضيح متقدم عند التصدير فقط (إعادة بناء تفاصيل، أبطأ وأثقل
+    /// على البطارية/الحرارة). لا يؤثر في المعاينة.
+    @Published var advancedZoomExport = false
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var exportedURL: URL?
@@ -411,13 +414,16 @@ final class EditorViewModel: ObservableObject {
             presetIntensity: presetIntensity,
             smartDolby: smartDolby,
             dolbyIntensity: dolbyIntensity,
+            advancedZoomExport: advancedZoomExport,
             sourceInfo: sourceInfo
         )
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
-            : (smartDolby
-               ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
-               : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي.")
+            : (advancedZoomExport
+               ? "جارٍ التصدير بالتوضيح المتقدم (إعادة بناء تفاصيل)… أبطأ من المعتاد، ابقَ داخل التطبيق."
+               : (smartDolby
+                  ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
+                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))
         Task {
             do {
                 let url = try await Exporter.export(settings: settings) { [weak self] value in

@@ -256,6 +256,9 @@ struct ContentView: View {
                         if vm.preserveOriginal {
                             chip("حفاظ على الأصلي", color: .orange)
                         }
+                        if vm.adjustments.zoomClarify > 0.01 {
+                            chip("توضيح زوم", color: accent)
+                        }
                         Spacer()
                         if vm.sourceURL != nil, !vm.exportResolutionText.isEmpty {
                             chip(vm.exportResolutionText, color: .white)
@@ -421,6 +424,9 @@ struct ContentView: View {
 
     private var editPanel: some View {
         Group {
+            sliderRow(title: "توضيح الزوم", value: $vm.adjustments.zoomClarify, range: 0...1)
+            Text("يعالج غواشة الزوم الرقمي أثناء التصوير: حدة متعددة المقاييس وتباين دقيق وإزالة ضباب، دون تنعيم. صفر = الفيديو الأصلي كما هو. للغواشة الشديدة فعّل «توضيح متقدم عند التصدير» من لوحة التصدير.")
+                .font(.caption2).foregroundStyle(.secondary)
             sliderRow(title: "سرعة التشغيل", value: $vm.speed, range: 0.25...3.0, format: "%.2f×")
             Text("نسبة الأبعاد").font(.subheadline)
             Picker("نسبة الأبعاد", selection: $vm.aspect) {
@@ -550,6 +556,12 @@ struct ContentView: View {
             if vm.smartDolby {
                 sliderRow(title: "قوة المعالجة الذكية", value: $vm.dolbyIntensity, range: 0...1)
                 Text("معالجة ذكية بأسلوب Dolby Vision: رفع الظلال، حماية الإضاءات، وتوسيع المدى الديناميكي والألوان، ثم تصدير HDR10 بصيغة HEVC Main10 ‏BT.2020/PQ حتى لو كان المصدر SDR. هذه ليست بيانات Dolby Vision ديناميكية أصلية؛ فتوليدها غير متاح عبر أدوات آبل للمطورين.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+
+            Toggle("توضيح متقدم عند التصدير (إعادة بناء تفاصيل)", isOn: $vm.advancedZoomExport)
+            if vm.advancedZoomExport {
+                Text("معالجة أثقل لإطارات الزوم المغوّشة: تكبير داخلي وإعادة بناء تفاصيل متعددة المقاييس ثم تصغير إلى دقة الإخراج. التصدير سيكون أبطأ ويسخّن الجهاز أكثر، خصوصًا عند 60 إطارًا. هذه إعادة بناء تفاصيل متقدمة على الجهاز، وليست نموذج ذكاء اصطناعي، ولا تخترع تفاصيل حقيقية لم تلتقطها الكاميرا. قوته تتبع سلايدر «توضيح الزوم» في التحرير.")
                     .font(.caption2).foregroundStyle(.orange)
             }
 
