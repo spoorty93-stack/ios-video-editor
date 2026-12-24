@@ -78,30 +78,31 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // تخطيط ملء الشاشة محسوب من حجم الشاشة الفعلي:
-            // المعاينة تأخذ كل الارتفاع المتبقي (ليست مربعًا ثابتًا)،
-            // ولوحة الأدوات مدمجة لا تزاحمها.
-            let panelHeight = min(176, max(140, geo.size.height * 0.20))
-            let chromeHeight: CGFloat = 48 + 88 + panelHeight + 22 + 60
+            // تخطيط ملء الشاشة محسوب من حجم الشاشة الفعلي.
+            // بطلب المستخدم المعاينة أصغر ومرفوعة للأعلى، ولوحة
+            // الأدوات أطول حتى تظهر خيارات أكثر بالأسفل دون تمرير.
+            // المعاينة تبقى بنسبة الإخراج الفعلية مع شارة الأبعاد.
+            let panelHeight = min(248, max(196, geo.size.height * 0.28))
+            let chromeHeight: CGFloat = 44 + 80 + panelHeight + 20 + 58
             let previewHeight = vm.sourceURL == nil
-                ? max(280, geo.size.height - 48 - 22 - 60)
-                : max(260, geo.size.height - chromeHeight)
+                ? max(260, geo.size.height - 44 - 20 - 58)
+                : max(220, geo.size.height - chromeHeight)
 
             VStack(spacing: 0) {
                 topBar
-                    .frame(height: 48)
+                    .frame(height: 44)
                 previewArea
                     .frame(width: geo.size.width, height: previewHeight)
                 if vm.sourceURL != nil {
                     transportAndTimeline
-                        .frame(height: 88)
+                        .frame(height: 80)
                     toolPanel
                         .frame(height: panelHeight)
                 }
                 statusLine
-                    .frame(height: 22)
+                    .frame(height: 20)
                 bottomToolbar
-                    .frame(height: 60)
+                    .frame(height: 58)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -216,7 +217,8 @@ struct ContentView: View {
             let ratio = previewRatio
             let innerW = min(geo.size.width, geo.size.height * ratio)
             let innerH = innerW / ratio
-            ZStack {
+            // المعاينة ملتصقة بالأعلى داخل منطقتها الأصغر.
+            ZStack(alignment: .top) {
                 Color.black
                 // الأساس: الفيديو الأصلي كما هو عبر AVPlayerLayer،
                 // داخل إطار بنسبة الإخراج. عند نسبة مقصوصة يملأ الإطار
@@ -242,14 +244,19 @@ struct ContentView: View {
                 }
                 if vm.sourceURL == nil {
                     emptyState
+                        .frame(width: geo.size.width, height: geo.size.height)
                 } else if vm.preview.player == nil, !vm.isExporting, vm.preview.frame == nil {
                     VStack(spacing: 8) {
                         ProgressView()
                         Text("جارٍ تحميل المعاينة…").foregroundStyle(.secondary)
                     }
+                    .frame(width: innerW, height: innerH)
                 }
                 VStack {
                     HStack(spacing: 8) {
+                        if vm.sceneDolby {
+                            chip("Dolby Vision تحليل المشاهد", color: accent)
+                        }
                         if vm.smartDolby {
                             chip("Dolby Vision ذكي", color: accent)
                         }
@@ -276,9 +283,11 @@ struct ContentView: View {
                     }
                 }
                 .padding(10)
+                .frame(width: geo.size.width, height: innerH)
                 if vm.isExporting {
                     Color.black.opacity(0.45)
                     VStack(spacing: 10) {
+                        Spacer()
                         ProgressView(value: min(max(vm.exportProgress, 0), 1))
                             .progressViewStyle(.circular)
                             .tint(accent)
@@ -288,7 +297,9 @@ struct ContentView: View {
                         Text("ابقَ داخل التطبيق حتى ينتهي")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Spacer()
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -425,7 +436,7 @@ struct ContentView: View {
     private var editPanel: some View {
         Group {
             sliderRow(title: "توضيح الزوم", value: $vm.adjustments.zoomClarify, range: 0...1)
-            Text("يعالج غواشة الزوم الرقمي أثناء التصوير: حدة متعددة المقاييس وتباين دقيق وإزالة ضباب، دون تنعيم. صفر = الفيديو الأصلي كما هو. للغواشة الشديدة فعّل «توضيح متقدم عند التصدير» من لوحة التصدير.")
+            Text("يعالج غواشة الزوم الرقمي أثناء التصوير: حدة متعددة المقاييس وتباين دقيق وإزالة ضباب، دون تنعيم. صفر = الفيديو الأصلي كما هو. ولتوضيح طبيعي دون حدة زائدة فعّل «توضيح زوم طبيعي عند التصدير» من لوحة التصدير.")
                 .font(.caption2).foregroundStyle(.secondary)
             sliderRow(title: "سرعة التشغيل", value: $vm.speed, range: 0.25...3.0, format: "%.2f×")
             Text("نسبة الأبعاد").font(.subheadline)
@@ -559,9 +570,39 @@ struct ContentView: View {
                     .font(.caption2).foregroundStyle(.orange)
             }
 
-            Toggle("توضيح متقدم عند التصدير (إعادة بناء تفاصيل)", isOn: $vm.advancedZoomExport)
+            // زر مستقل واضح لتحليل المشاهد التكيفي.
+            Button {
+                vm.sceneDolby.toggle()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: vm.sceneDolby
+                          ? "checkmark.circle.fill" : "wand.and.stars")
+                        .font(.system(size: 20))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dolby Vision تحليل المشاهد")
+                            .font(.headline)
+                        Text(vm.sceneDolby
+                             ? "مفعّل: يحلّل إضاءة كل مشهد ويحسّنه تكيفيًا"
+                             : "يحلّل إضاءة كل مشهد ويحسّنه تكيفيًا")
+                            .font(.caption2)
+                            .foregroundStyle(vm.sceneDolby ? .black.opacity(0.7) : .secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .background(vm.sceneDolby ? accent : Color(white: 0.16))
+                .foregroundStyle(vm.sceneDolby ? .black : .white)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            if vm.sceneDolby {
+                sliderRow(title: "قوة تحليل المشاهد", value: $vm.sceneIntensity, range: 0...1)
+                Text("يحلّل توزيع إضاءة كل مشهد (ظلال ووسيط وقمم وتشبع) ويشتق منحنى إضاءة خاصًا به: رفع ظلال وحماية قمم وتعريض تكيفي، مع تنعيم زمني حتى لا يومض بين المشاهد. يظهر في المعاينة ويُصدَّر HDR10 بصيغة HEVC Main10 ‏BT.2020/PQ. هذا تحليل مشاهد على الجهاز بأسلوب Dolby Vision، وليس بيانات Dolby Vision ديناميكية أصلية.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+
+            Toggle("توضيح زوم طبيعي عند التصدير (بدون حدة زائدة)", isOn: $vm.advancedZoomExport)
             if vm.advancedZoomExport {
-                Text("معالجة أثقل لإطارات الزوم المغوّشة: تكبير داخلي وإعادة بناء تفاصيل متعددة المقاييس ثم تصغير إلى دقة الإخراج. التصدير سيكون أبطأ ويسخّن الجهاز أكثر، خصوصًا عند 60 إطارًا. هذه إعادة بناء تفاصيل متقدمة على الجهاز، وليست نموذج ذكاء اصطناعي، ولا تخترع تفاصيل حقيقية لم تلتقطها الكاميرا. قوته تتبع سلايدر «توضيح الزوم» في التحرير.")
+                Text("معالجة لطيفة لإطارات الزوم المغوّشة: تكبير عالي الجودة واسترجاع تباين/ألوان مغسولة ثم تصغير نظيف إلى دقة الإخراج، دون مرورات حدة ودون هالات أو حواف مصطنعة، فيبقى المظهر طبيعيًا. التصدير أبطأ ويسخّن الجهاز أكثر، خصوصًا عند 60 إطارًا. ليست نموذج ذكاء اصطناعي ولا تخترع تفاصيل حقيقية لم تلتقطها الكاميرا.")
                     .font(.caption2).foregroundStyle(.orange)
             }
 

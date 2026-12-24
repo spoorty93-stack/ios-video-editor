@@ -3,6 +3,199 @@ import CoreImage
 import Metal
 import UIKit
 
+
+/// معاملات تحسين مشهد واحدة مشتقة من تحليل إضاءة الإطار.
+/// القيم محايدة افتراضيًا، وتُضرب بقوة الوضع عند التطبيق.
+struct SceneDolbyParams: Equatable {
+    var exposureEV: Double = 0        // -0.4...0.5
+    var shadowLift: Double = 0        // 0...0.8
+    var highlightProtect: Double = 0  // 0...0.7
+    var contrast: Double = 0          // -0.05...0.12 زيادة عن 1
+    var saturationBoost: Double = 0   // -0.05...0.16
+    var vibrance: Double = 0          // 0...0.35
+    var clarity: Double = 0           // 0...0.35 تباين موضعي واسع
+
+    func lerped(to other: SceneDolbyParams, alpha: Double) -> SceneDolbyParams {
+        let a = min(max(alpha, 0), 1)
+        func m(_ x: Double, _ y: Double) -> Double { x + (y - x) * a }
+        return SceneDolbyParams(
+            exposureEV: m(exposureEV, other.exposureEV),
+            shadowLift: m(shadowLift, other.shadowLift),
+            highlightProtect: m(highlightProtect, other.highlightProtect),
+            contrast: m(contrast, other.contrast),
+            saturationBoost: m(saturationBoost, other.saturationBoost),
+            vibrance: m(vibrance, other.vibrance),
+            clarity: m(clarity, other.clarity))
+    }
+}
+
+/// محلّل مشاهد لوضع «Dolby Vision تحليل المشاهد»:
+/// - يحلّل نسخة مصغرة (حتى 160px) بـ CIAreaHistogram، وبمعدل
+///   مخفّض (كل 0.25 ثانية) حتى لا يبطئ المعاينة أو التصدير.
+/// - يشتق معاملات إضاءة/ظلال/إضاءات/تشبع من توزيع الإضاءة
+///   (متوسط ومئويات ونسب الظلال والقمم)، لكل مشهد على حدة.
+/// - ينعّم المعاملات زمنيًا (ثابت زمني ~0.6 ثانية، وأسرع عند
+///   قطع مشهد واضح) حتى لا يومض التحسين بين الإطارات.
+/// هذا تحليل مشاهد على الجهاز بأسلوب Dolby Vision، وليس بيانات
+/// Dolby Vision ديناميكية أصلية؛ التصدير HDR10/PQ.
+final class SceneDolbyAnalyzer {
+    private var smoothed: SceneDolbyParams?
+    private var lastMean: Double = -1
+    private var lastMedian: Double = -1
+    private var lastAnalysisTime: Double = -1
+    private var nextAnalysisTime: Double = 0
+
+    func reset() {
+        smoothed = nil
+        lastMean = -1
+        lastMedian = -1
+        lastAnalysisTime = -1
+        nextAnalysisTime = 0
+    }
+
+    /// معاملات المشهد الحالي؛ يعيد آخر معاملات منعمّة بين التحليلات.
+    /// - Parameter time: زمن الإطار داخل الفيديو بالثواني.
+    func params(for image: CIImage, at time: Double,
+                context: CIContext) -> SceneDolbyParams {
+        let t = time.isFinite ? max(0, time) : 0
+        if let current = smoothed, t < nextAnalysisTime {
+            return current
+        }
+        guard let stats = analyze(image, context: context) else {
+            return smoothed ?? SceneDolbyParams()
+        }
+        let target = derive(from: stats)
+        let result: SceneDolbyParams
+        if let current = smoothed, lastAnalysisTime >= 0 {
+            let dt = max(0.01, t - lastAnalysisTime)
+            // قطع مشهد: قفزة كبيرة في المتوسط/الوسيط => تكيّف أسرع
+            // لكن ليس فوريًا حتى لا يحدث وميض عند أول إطار.
+            let cut = abs(stats.mean - lastMean) > 0.22
+                || abs(stats.median - lastMedian) > 0.28
+            let tau = cut ? 0.18 : 0.6
+            let alpha = 1.0 - exp(-dt / tau)
+            result = current.lerped(to: target, alpha: alpha)
+        } else {
+            result = target
+        }
+        smoothed = result
+        lastMean = stats.mean
+        lastMedian = stats.median
+        lastAnalysisTime = t
+        nextAnalysisTime = t + 0.25
+        return result
+    }
+
+    private struct Stats {
+        var mean: Double
+        var p10: Double
+        var median: Double
+        var p90: Double
+        var shadowFraction: Double
+        var highlightFraction: Double
+        var saturation: Double
+    }
+
+    private func analyze(_ image: CIImage, context: CIContext) -> Stats? {
+        let extent = image.extent
+        guard extent.width.isFinite, extent.height.isFinite,
+              extent.width > 4, extent.height > 4 else { return nil }
+        // نسخة صغيرة للتحليل فقط؛ لا تمسّ إطار العرض/التصدير.
+        let small = VideoProcessor.downscaled(image, maxSide: 160)
+        let w = max(2, Int(small.extent.width.rounded()))
+        let h = max(2, Int(small.extent.height.rounded()))
+        let count = 64
+        guard let filter = CIFilter(name: "CIAreaHistogram") else { return nil }
+        filter.setValue(small, forKey: kCIInputImageKey)
+        filter.setValue(CIVector(x: small.extent.origin.x,
+                                 y: small.extent.origin.y,
+                                 z: small.extent.width,
+                                 w: small.extent.height),
+                        forKey: "inputExtent")
+        filter.setValue(count, forKey: "inputCount")
+        // مقياس يجعل أكبر خانة ضمن 255 عند التصيير RGBA8.
+        filter.setValue(255.0 / Double(w * h), forKey: "inputScale")
+        guard let hist = filter.outputImage else { return nil }
+        var pixels = [UInt8](repeating: 0, count: count * 4)
+        context.render(hist, toBitmap: &pixels, rowBytes: count * 4,
+                       bounds: CGRect(x: 0, y: 0, width: count, height: 1),
+                       format: .RGBA8,
+                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB)
+                           ?? CGColorSpaceCreateDeviceRGB())
+        // توزيع إضاءة تقريبي من قنوات RGB بأوزان Rec.709،
+        // ومتوسطات قنوات لتقدير التشبع. التطبيع بمجموع الخانات
+        // يجعل النتيجة مستقلة عن مقياس الفلتر.
+        var lumaBins = [Double](repeating: 0, count: count)
+        var channelTotals = [Double](repeating: 0, count: 3)
+        var channelWeighted = [Double](repeating: 0, count: 3)
+        let weights = [0.2126, 0.7152, 0.0722]
+        for bin in 0..<count {
+            let center = (Double(bin) + 0.5) / Double(count)
+            for ch in 0..<3 {
+                let v = Double(pixels[bin * 4 + ch])
+                lumaBins[bin] += v * weights[ch]
+                channelTotals[ch] += v
+                channelWeighted[ch] += v * center
+            }
+        }
+        let total = lumaBins.reduce(0, +)
+        guard total > 0 else { return nil }
+        func percentile(_ q: Double) -> Double {
+            var acc = 0.0
+            for bin in 0..<count {
+                acc += lumaBins[bin]
+                if acc / total >= q {
+                    return (Double(bin) + 0.5) / Double(count)
+                }
+            }
+            return 1
+        }
+        var mean = 0.0, shadow = 0.0, highlight = 0.0
+        for bin in 0..<count {
+            let center = (Double(bin) + 0.5) / Double(count)
+            let frac = lumaBins[bin] / total
+            mean += center * frac
+            if center < 0.10 { shadow += frac }
+            if center > 0.90 { highlight += frac }
+        }
+        let means = (0..<3).map { ch in
+            channelTotals[ch] > 0 ? channelWeighted[ch] / channelTotals[ch] : mean
+        }
+        let maxC = means.max() ?? mean
+        let minC = means.min() ?? mean
+        let saturation = maxC > 0.01 ? (maxC - minC) / maxC : 0
+        return Stats(mean: mean, p10: percentile(0.10),
+                     median: percentile(0.50), p90: percentile(0.90),
+                     shadowFraction: shadow, highlightFraction: highlight,
+                     saturation: saturation)
+    }
+
+    private func derive(from s: Stats) -> SceneDolbyParams {
+        func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+            min(max(v, lo), hi)
+        }
+        var p = SceneDolbyParams()
+        // تعريض تكيفي نحو وسيط مستهدف ~0.42، محدود حتى لا يغسل
+        // المشاهد الليلية المقصودة أو يحرق النهارية.
+        p.exposureEV = clamp((0.42 - s.median) * 0.9, -0.35, 0.45)
+        // رفع ظلال بقدر عمقها ونسبتها.
+        p.shadowLift = clamp((0.16 - s.p10) * 1.6 + s.shadowFraction * 0.45,
+                             0, 0.8)
+        // حماية قمم بقدر قرب p90 من الاحتراق ونسبة الإضاءات العالية.
+        p.highlightProtect = clamp((s.p90 - 0.78) * 1.4
+                                   + s.highlightFraction * 0.8, 0, 0.7)
+        // مشهد مسطّح (مدى ضيق) يحتاج تباينًا؛ واسع المدى يحتاج أقل.
+        let range = max(0.05, s.p90 - s.p10)
+        p.contrast = clamp((0.62 - range) * 0.22, -0.03, 0.12)
+        // تشبع: تعزيز الباهت، وتهدئة المشبّع أصلًا.
+        p.saturationBoost = clamp((0.28 - s.saturation) * 0.45, -0.05, 0.16)
+        p.vibrance = clamp(0.12 + (0.28 - s.saturation) * 0.5, 0.05, 0.35)
+        // وضوح موضعي خفيف يزيد في المشاهد المسطّحة/المغسولة.
+        p.clarity = clamp(0.14 + (0.62 - range) * 0.3, 0.08, 0.35)
+        return p
+    }
+}
+
 /// معالجة الألوان والحدة بـ Core Image. تُستخدم نفس الدالة في المعاينة والتصدير
 /// حتى يطابق ما يراه المستخدم ما يخرج في الملف.
 enum VideoProcessor {
@@ -112,13 +305,14 @@ enum VideoProcessor {
         return image.cropped(to: extent)
     }
 
-    /// إعادة بناء تفاصيل متقدمة عند التصدير فقط (أبطأ، وتُسمّى في
-    /// الواجهة بصدق «توضيح متقدم» لا نموذج ذكاء اصطناعي):
-    /// تكبير Lanczos داخلي 1.5×، ثم توضيح زوم متعدد المقاييس ومرور
-    /// فكّ التفاف تقريبي (deconvolution) ثانٍ على الدقة الأعلى، ثم
-    /// تصغير Lanczos إلى دقة الإخراج وحدة أخيرة خفيفة. العمل على دقة
-    /// أعلى يجعل الحدة أنظف وبهالات أقل من التوضيح المباشر، لكنه لا
-    /// يخترع تفاصيل حقيقية لم تلتقطها الكاميرا.
+    /// توضيح زوم طبيعي عند التصدير فقط (أبطأ، ويُسمّى في الواجهة
+    /// بصدق «توضيح طبيعي» لا نموذج ذكاء اصطناعي): تكبير Lanczos
+    /// داخلي 1.5×، ثم استرجاع لطيف للتباين/الألوان المغسولة من
+    /// الزوم وتباين موضعي واسع جدًا وخفيف، ثم تصغير Lanczos إلى
+    /// دقة الإخراج. بطلب المستخدم لا توجد مرورات حدة حواف
+    /// (Unsharp صغير النصف قطر أو SharpenLuminance) ولا حدة
+    /// أخيرة، حتى لا تزيد الحدة ولا تظهر هالات/حواف مصطنعة؛
+    /// المظهر يبقى طبيعيًا وناعمًا. لا يخترع تفاصيل حقيقية.
     /// - Parameter image: إطار بدقة الإخراج النهائية وأصله صفر.
     static func advancedZoomReconstruct(_ image: CIImage, strength: Double) -> CIImage {
         let extent = image.extent
@@ -145,15 +339,18 @@ enum VideoProcessor {
                 width: (extent.width * factor).rounded(),
                 height: (extent.height * factor).rounded()))
         }
-        work = zoomClarifyChain(work, strength: s, radiusScale: Double(factor))
-        // مرور فكّ التفاف تقريبي ثانٍ بأنصاف أقطار صغيرة على الدقة
-        // الأعلى: يعاكس انتشار الغواشة دون دفع الهالات بقوة.
+        // استرجاع لطيف على الدقة الأعلى دون أي حدة حواف:
+        // الزوم الرقمي يغسل التباين والتشبع، فنعيدهما بقدر صغير،
+        // مع تباين موضعي واسع جدًا (نصف قطر كبير) وشدة ضئيلة
+        // يفصل الطبقات دون رسم حواف أو هالات حول التفاصيل.
+        work = apply("CIColorControls", to: work, [
+            kCIInputContrastKey: 1.0 + 0.05 * s,
+            kCIInputSaturationKey: 1.0 + 0.04 * s,
+            kCIInputBrightnessKey: -0.004 * s
+        ])
         work = apply("CIUnsharpMask", to: work, [
-            kCIInputRadiusKey: 1.3 * Double(factor),
-            kCIInputIntensityKey: 0.40 * s
-        ]).cropped(to: work.extent)
-        work = apply("CISharpenLuminance", to: work, [
-            kCIInputSharpnessKey: 0.35 * s
+            kCIInputRadiusKey: 14.0 * Double(factor),
+            kCIInputIntensityKey: 0.10 * s
         ]).cropped(to: work.extent)
         if factor > 1.01 {
             // تصغير Lanczos إلى أبعاد الإخراج بالضبط (لا تقريب قد
@@ -169,11 +366,8 @@ enum VideoProcessor {
                 y: -work.extent.origin.y))
             work = work.cropped(to: extent)
         }
-        // حدة أخيرة خفيفة بعد التصغير لتعويض تنعيم Lanczos.
-        work = apply("CIUnsharpMask", to: work, [
-            kCIInputRadiusKey: 1.0,
-            kCIInputIntensityKey: 0.20 * s
-        ])
+        // لا حدة أخيرة بعد التصغير بطلب المستخدم: الإخراج يبقى
+        // بالمظهر الطبيعي الناعم دون حواف مصطنعة.
         return work.cropped(to: extent)
     }
 
@@ -183,7 +377,9 @@ enum VideoProcessor {
     /// - Parameter dolbyIntensity: قوة المعالجة الذكية 0...1.
     static func filtered(_ input: CIImage, preset: ColorPreset, adj: Adjustments,
                          smartDolby: Bool = false, dolbyIntensity: Double = 0.7,
-                         presetIntensity: Double = 1.0) -> CIImage {
+                         presetIntensity: Double = 1.0,
+                         sceneParams: SceneDolbyParams? = nil,
+                         sceneIntensity: Double = 0.8) -> CIImage {
         // حماية من امتدادات فارغة/لانهائية قد تُسقط التصيير.
         let inputExtent = input.extent
         guard inputExtent.width.isFinite, inputExtent.height.isFinite,
@@ -286,7 +482,7 @@ enum VideoProcessor {
         // 8) معالجة Dolby Vision الذكية: منحنى إضاءة يرفع الظلال ويحمي
         //    الإضاءات العالية، مع تعزيز مدروس للتشبع والحيوية، لمحاكاة
         //    «التصوير الذكي» واسع المدى الديناميكي.
-        if smartDolby {
+        if smartDolby, sceneParams == nil {
             let i = clamp(dolbyIntensity, 0, 1)
             if i > 0.01 {
                 // منحنى S ناعم: رفع الأسود/الظلال وضغط القمم.
@@ -322,6 +518,49 @@ enum VideoProcessor {
                 image = apply("CISharpenLuminance", to: image, [
                     kCIInputSharpnessKey: 0.35 * i
                 ])
+            }
+        }
+
+        // 8أ) تحليل المشاهد التكيفي: معاملات مشتقة من إضاءة هذا
+        //     المشهد تحديدًا (منعمّة زمنيًا في SceneDolbyAnalyzer).
+        //     عند حضورها تحلّ محل منحنى Dolby الذكي الثابت أعلاه
+        //     فلا تتضاعف المعالجة؛ انظر شرط smartDolby.
+        if let sp = sceneParams {
+            let i = clamp(sceneIntensity, 0, 1)
+            if i > 0.01 {
+                let lift = sp.shadowLift * i
+                let protect = sp.highlightProtect * i
+                image = apply("CIToneCurve", to: image, [
+                    "inputPoint0": CIVector(x: 0, y: 0.03 * lift),
+                    "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.12 * lift),
+                    "inputPoint2": CIVector(x: 0.5, y: 0.5 + 0.03 * i),
+                    "inputPoint3": CIVector(x: 0.75, y: 0.75 - 0.04 * protect),
+                    "inputPoint4": CIVector(x: 1, y: 1 - 0.05 * protect)
+                ])
+                image = apply("CIHighlightShadowAdjust", to: image, [
+                    "inputShadowAmount": clamp(0.55 * lift, 0, 1),
+                    "inputHighlightAmount": clamp(1.0 - 0.45 * protect, 0, 2),
+                    "inputRadius": 0.0
+                ])
+                if abs(sp.exposureEV) > 0.01 {
+                    image = apply("CIExposureAdjust", to: image, [
+                        kCIInputEVKey: sp.exposureEV * i
+                    ])
+                }
+                image = apply("CIVibrance", to: image, [
+                    "inputAmount": clamp(sp.vibrance * i, -1, 1)
+                ])
+                image = apply("CIColorControls", to: image, [
+                    kCIInputSaturationKey: clamp(1.0 + sp.saturationBoost * i, 0, 2),
+                    kCIInputContrastKey: clamp(1.0 + sp.contrast * i, 0.5, 1.6),
+                    kCIInputBrightnessKey: 0.0
+                ])
+                if sp.clarity > 0.01 {
+                    image = apply("CIUnsharpMask", to: image, [
+                        kCIInputRadiusKey: 12.0,
+                        kCIInputIntensityKey: clamp(sp.clarity * i, 0, 1)
+                    ])
+                }
             }
         }
 

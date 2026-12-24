@@ -48,6 +48,10 @@ final class PreviewController: ObservableObject {
     var adjustments = Adjustments()
     var smartDolby = false
     var dolbyIntensity: Double = 0.7
+    /// تحليل مشاهد تكيفي بأسلوب Dolby Vision (زر مستقل).
+    var sceneDolby = false
+    var sceneIntensity: Double = 0.8
+    private let sceneAnalyzer = SceneDolbyAnalyzer()
     /// المعاينة تعرض الفيديو الأصلي كما هو عبر AVPlayerLayer؛ الإطار
     /// المفلتر لا يُصيَّر ولا يغطيها إلا عند اختيار المستخدم فلترًا أو
     /// تعديلًا فعليًا، ودون أي حدة/تحسين إضافي من عندنا.
@@ -61,6 +65,7 @@ final class PreviewController: ObservableObject {
         loadGeneration += 1
         let generation = loadGeneration
         stop(clearFrame: true)
+        sceneAnalyzer.reset()
         transform = .identity
         transformLoaded = false
         lastPublishedSecond = -1
@@ -131,6 +136,7 @@ final class PreviewController: ObservableObject {
         // حتى يصل إطار مفلتر جديد، فلا يغطي إطار قديم الصورة الحالية.
         frame = nil
         frameTime = -1
+        sceneAnalyzer.reset()
         currentTime = target
         lastPublishedSecond = target
         needsFrameUntil = CACurrentMediaTime() + 2.0
@@ -206,10 +212,20 @@ final class PreviewController: ObservableObject {
             // إطار الفلتر حتى 1440 للضلع الطويل (فوق بكسلات الشاشة
             // الفعلية ~1248) حتى لا يُكبَّر عند العرض فيبدو مغوّشًا.
             image = VideoProcessor.downscaled(image, maxSide: 1440)
+            // تحليل المشهد من الإطار الأصلي (قبل الفلاتر حتى لا
+            // تتغذى المعالجة على ناتجها)، على نسخة صغيرة وبمعدل
+            // مخفّض داخل المحلّل، مع تنعيم زمني ضد الوميض.
+            let sceneParams = sceneDolby
+                ? sceneAnalyzer.params(for: image,
+                                       at: CMTimeGetSeconds(itemTime),
+                                       context: VideoProcessor.ciContext)
+                : nil
             image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
                                             smartDolby: smartDolby,
                                             dolbyIntensity: dolbyIntensity,
-                                            presetIntensity: presetIntensity)
+                                            presetIntensity: presetIntensity,
+                                            sceneParams: sceneParams,
+                                            sceneIntensity: sceneIntensity)
             guard image.extent.width.isFinite, image.extent.height.isFinite,
                   image.extent.width > 0, image.extent.height > 0 else { return }
             if let cg = VideoProcessor.ciContext.createCGImage(
@@ -277,7 +293,12 @@ final class EditorViewModel: ObservableObject {
     @Published var fps: Int = 60
     @Published var exportQuality: ExportQuality = .fullHD
     @Published var preserveOriginal = false {
-        didSet { if preserveOriginal { smartDolby = false } }
+        didSet {
+            if preserveOriginal {
+                smartDolby = false
+                sceneDolby = false
+            }
+        }
     }
     /// معالجة ذكية بأسلوب Dolby Vision + تصدير HDR10/PQ (ليست بيانات DV أصلية).
     @Published var smartDolby = false {
@@ -289,7 +310,19 @@ final class EditorViewModel: ObservableObject {
     @Published var dolbyIntensity: Double = 0.7 {
         didSet { syncPreview() }
     }
-    /// توضيح متقدم عند التصدير فقط (إعادة بناء تفاصيل، أبطأ وأثقل
+    /// زر «Dolby Vision تحليل المشاهد»: تحليل إضاءة كل مشهد
+    /// وتحسين تكيفي + تصدير HDR10/PQ. مستقل عن Dolby الذكي
+    /// الثابت، وليس بيانات DV ديناميكية أصلية.
+    @Published var sceneDolby = false {
+        didSet {
+            if sceneDolby { preserveOriginal = false }
+            syncPreview()
+        }
+    }
+    @Published var sceneIntensity: Double = 0.8 {
+        didSet { syncPreview() }
+    }
+    /// توضيح زوم طبيعي عند التصدير فقط (استرجاع لطيف بلا حدة زائدة، أبطأ وأثقل
     /// على البطارية/الحرارة). لا يؤثر في المعاينة.
     @Published var advancedZoomExport = false
     @Published var isExporting = false
@@ -316,6 +349,7 @@ final class EditorViewModel: ObservableObject {
         (preset.id != "none" && presetIntensity > 0.01)
             || adjustments != Adjustments()
             || smartDolby
+            || sceneDolby
     }
 
     private func syncPreview() {
@@ -325,6 +359,8 @@ final class EditorViewModel: ObservableObject {
         preview.adjustments = adjustments
         preview.smartDolby = smartDolby
         preview.dolbyIntensity = dolbyIntensity
+        preview.sceneDolby = sceneDolby
+        preview.sceneIntensity = sceneIntensity
         preview.refreshFrame()
     }
 
@@ -414,16 +450,20 @@ final class EditorViewModel: ObservableObject {
             presetIntensity: presetIntensity,
             smartDolby: smartDolby,
             dolbyIntensity: dolbyIntensity,
+            sceneDolby: sceneDolby,
+            sceneIntensity: sceneIntensity,
             advancedZoomExport: advancedZoomExport,
             sourceInfo: sourceInfo
         )
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
             : (advancedZoomExport
-               ? "جارٍ التصدير بالتوضيح المتقدم (إعادة بناء تفاصيل)… أبطأ من المعتاد، ابقَ داخل التطبيق."
-               : (smartDolby
+               ? "جارٍ التصدير بتوضيح الزوم الطبيعي (بدون حدة زائدة)… أبطأ من المعتاد، ابقَ داخل التطبيق."
+               : (sceneDolby
+                  ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… ابقَ داخل التطبيق."
+                  : (smartDolby
                   ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… ابقَ داخل التطبيق."
-                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي."))
+                  : "جارٍ التصدير… ابقَ داخل التطبيق حتى ينتهي.")))
         Task {
             do {
                 let url = try await Exporter.export(settings: settings) { [weak self] value in

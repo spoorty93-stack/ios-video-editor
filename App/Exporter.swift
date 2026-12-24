@@ -25,7 +25,12 @@ struct ExportSettings {
     /// Dolby Vision ديناميكية حقيقية (غير متاحة عبر AVFoundation).
     var smartDolby: Bool = false
     var dolbyIntensity: Double = 0.7
-    /// توضيح متقدم عند التصدير: إعادة بناء تفاصيل متعددة المقاييس
+    /// تحليل مشاهد تكيفي بأسلوب Dolby Vision + تصدير HDR10/PQ
+    /// Main10. تحليل إضاءة لكل مشهد على الجهاز، لا بيانات DV
+    /// ديناميكية أصلية.
+    var sceneDolby: Bool = false
+    var sceneIntensity: Double = 0.8
+    /// توضيح زوم طبيعي عند التصدير: استرجاع لطيف بلا حدة حواف
     /// على دقة داخلية أعلى (أبطأ). ليست نموذج ذكاء اصطناعي؛ انظر
     /// VideoProcessor.advancedZoomReconstruct.
     var advancedZoomExport: Bool = false
@@ -222,7 +227,8 @@ enum Exporter {
         let size = outputSize(source: settings.sourceInfo, aspect: settings.aspect,
                               quality: settings.exportQuality, fps: fps)
         // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
-        let isHDR = settings.smartDolby || settings.sourceInfo.isHDR
+        let isHDR = settings.smartDolby || settings.sceneDolby
+            || settings.sourceInfo.isHDR
 
         // القارئ
         let reader = try AVAssetReader(asset: composition)
@@ -322,7 +328,8 @@ enum Exporter {
             ]
         }
         if isHDR {
-            let transfer = (!settings.smartDolby && settings.sourceInfo.transferFunction == "HLG")
+            let transfer = (!settings.smartDolby && !settings.sceneDolby
+                            && settings.sourceInfo.transferFunction == "HLG")
                 ? AVVideoTransferFunction_ITU_R_2100_HLG
                 : AVVideoTransferFunction_SMPTE_ST_2084_PQ
             videoSettings[AVVideoColorPropertiesKey] = [
@@ -465,6 +472,9 @@ enum Exporter {
             }
         }
 
+        // محلّل مشاهد خاص بهذا التصدير: تنعيم زمني عبر الإطارات،
+        // وتحليل على نسخة صغيرة كل 0.25 ثانية فقط.
+        let sceneAnalyzer = SceneDolbyAnalyzer()
         func process(_ sample: CMSampleBuffer) -> CIImage? {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
             var image = CIImage(cvPixelBuffer: pixelBuffer)
@@ -502,12 +512,23 @@ enum Exporter {
                 translationX: -image.extent.origin.x,
                 y: -image.extent.origin.y))
             image = image.cropped(to: renderRect)
+            // تحليل المشهد من الإطار قبل الفلاتر (بعد القصّ والتصغير
+            // لدقة الإخراج؛ المحلّل يصغّر داخليًا إلى 160px).
+            let pts = CMTimeGetSeconds(
+                CMSampleBufferGetPresentationTimeStamp(sample))
+            let sceneParams = settings.sceneDolby
+                ? sceneAnalyzer.params(for: image,
+                                       at: pts.isFinite ? pts : 0,
+                                       context: VideoProcessor.exportContext)
+                : nil
             image = VideoProcessor.filtered(image, preset: settings.preset,
                                             adj: settings.adjustments,
                                             smartDolby: settings.smartDolby,
                                             dolbyIntensity: settings.dolbyIntensity,
-                                            presetIntensity: settings.presetIntensity)
-            // توضيح متقدم عند التصدير (اختياري وأبطأ): إعادة بناء
+                                            presetIntensity: settings.presetIntensity,
+                                            sceneParams: sceneParams,
+                                            sceneIntensity: settings.sceneIntensity)
+            // توضيح زوم طبيعي عند التصدير (اختياري وأبطأ): استرجاع لطيف
             // تفاصيل على دقة داخلية أعلى. قوته من سلايدر توضيح الزوم
             // إن حرّكه المستخدم، وإلا قوة افتراضية متوسطة-عالية.
             // عند تفعيله يحلّ محل الحدة التعويضية الخفيفة أدناه.
