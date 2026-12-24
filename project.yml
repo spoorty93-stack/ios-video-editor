@@ -18,6 +18,14 @@ targets:
         excludes:
           - "Info.plist"
           - "**/Info.plist"
+          - "Models"
+          - "Models/**"
+      # نماذج AI المضمّنة: خطوة في GitHub Actions تنزّلها إلى
+      # App/Models قبل xcodegen (RealESRGANGeneralX4v3.mlpackage
+      # وDeblurPro.mlpackage)، فيجمّعها Xcode إلى .mlmodelc داخل
+      # حزمة التطبيق. optional حتى لا ينكسر البناء المحلي بدونها.
+      - path: App/Models
+        optional: true
     info:
       path: App/Info.plist
       properties:

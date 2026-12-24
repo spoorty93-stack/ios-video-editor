@@ -330,7 +330,7 @@ final class EditorViewModel: ObservableObject {
         didSet { if advancedZoomExport { aiUpscale = false } }
     }
     /// AI Upscale حقيقي بنموذج Real-ESRGAN عند التصدير فقط.
-    /// تفعيله يبدأ تنزيل النموذج أول مرة (حوالي 2.5MB).
+    /// النموذج مضمّن داخل التطبيق؛ تفعيله يجهّزه (والتنزيل fallback فقط).
     @Published var aiUpscale = false {
         didSet {
             if aiUpscale {
@@ -341,7 +341,7 @@ final class EditorViewModel: ObservableObject {
         }
     }
     /// مساعد AI إزالة الغواشة (DeblurPro/NAFNet) عند التصدير.
-    /// تفعيله يبدأ تنزيل النموذج أول مرة (حوالي 32MB).
+    /// النموذج مضمّن داخل التطبيق؛ تفعيله يجهّزه (والتنزيل fallback فقط).
     @Published var aiDeblur = false {
         didSet {
             if aiDeblur {
@@ -380,7 +380,9 @@ final class EditorViewModel: ObservableObject {
     /// تنزيل/تجهيز نموذج AI Upscale عند التفعيل، مع رسائل حالة عربية.
     func prepareAIModel() {
         guard !aiModelManager.isReady else { return }
-        statusMessage = "جارٍ تنزيل نموذج AI Upscale (حوالي 2.5MB) أول مرة…"
+        statusMessage = aiModelManager.isBundledModel
+            ? "جارٍ تجهيز نموذج AI Upscale المضمّن داخل التطبيق…"
+            : "جارٍ تنزيل نموذج AI Upscale (حوالي 2.5MB) أول مرة…"
         Task {
             do {
                 _ = try await aiModelManager.ensureModel()
@@ -394,7 +396,9 @@ final class EditorViewModel: ObservableObject {
     /// تنزيل/تجهيز نموذج إزالة الغواشة عند التفعيل.
     func prepareDeblurModel() {
         guard !deblurModelManager.isReady else { return }
-        statusMessage = "جارٍ تنزيل نموذج إزالة الغواشة (حوالي 32MB) أول مرة…"
+        statusMessage = deblurModelManager.isBundledModel
+            ? "جارٍ تجهيز نموذج إزالة الغواشة المضمّن داخل التطبيق…"
+            : "جارٍ تنزيل نموذج إزالة الغواشة (حوالي 32MB) أول مرة…"
         Task {
             do {
                 _ = try await deblurModelManager.ensureModel()

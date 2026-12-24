@@ -8,11 +8,13 @@ import System
 /// مساعد AI لإزالة الغواشة بنموذج DeblurPro (NAFNet width32،
 /// أوزان GoPro) بنسخة Core ML ‏fp16 لـ iOS 17+.
 ///
-/// النموذج لا يُضمَّن في الـIPA؛ يُنزَّل أول استخدام كأرشيف Apple
-/// Archive ‏(.mlpackage.aar، حوالي 32MB) من مستودع
-/// taipham1803/rustpdf-models على Hugging Face، وتُتحقق بصمة
-/// SHA-256 والحجم كما نشرهما كتالوج المستودع، ثم يُفك الأرشيف
-/// بإطار AppleArchive النظامي ويُجمَّع النموذج ويُخزَّن.
+/// النموذج مضمّن داخل الـIPA: خطوة في GitHub Actions تنزّل أرشيفه
+/// ‏(.mlpackage.aar، حوالي 32MB) من مستودع
+/// taipham1803/rustpdf-models على Hugging Face مع تحقق بصمة
+/// SHA-256 والحجم، وتفكّه إلى App/Models/DeblurPro.mlpackage قبل
+/// البناء، فيجمّعه Xcode إلى .mlmodelc داخل حزمة التطبيق ويُستخدم
+/// مباشرة دون إنترنت. إن غاب من الحزمة لأي سبب، يبقى التنزيل أول
+/// استخدام وفك الأرشيف بإطار AppleArchive fallback كما كان.
 /// النموذج الأصلي NAFNet من megvii-research، رخصة MIT.
 /// عقد النموذج: مدخل image ‏1×3×384×384 RGB بقيم 0...1،
 /// ومخرج output بنفس الحجم (استعادة غواشة حركة، لا تكبير).
@@ -60,9 +62,41 @@ final class AIDeblurModelManager: NSObject, ObservableObject {
                                           isDirectory: true)
     }
 
+    /// النموذج المجمّع المضمّن داخل حزمة التطبيق (يضعه البناء في
+    /// App/Models فيجمّعه Xcode إلى .mlmodelc في جذر الحزمة).
+    private var bundledCompiledURL: URL? {
+        Bundle.main.url(forResource: "DeblurPro", withExtension: "mlmodelc")
+            ?? Bundle.main.url(forResource: "DeblurPro",
+                               withExtension: "mlmodelc",
+                               subdirectory: "Models")
+    }
+
+    /// حزمة النموذج الخام المضمّنة إن وُجدت دون تجميع Xcode لها.
+    private var bundledPackageURL: URL? {
+        Bundle.main.url(forResource: "DeblurPro", withExtension: "mlpackage")
+            ?? Bundle.main.url(forResource: "DeblurPro",
+                               withExtension: "mlpackage",
+                               subdirectory: "Models")
+    }
+
+    /// أرشيف النموذج المضمّن إن وُجد بصيغته الأصلية .aar.
+    private var bundledArchiveURL: URL? {
+        Bundle.main.url(forResource: "DeblurPro.mlpackage",
+                        withExtension: "aar")
+            ?? Bundle.main.url(forResource: "DeblurPro.mlpackage",
+                               withExtension: "aar",
+                               subdirectory: "Models")
+    }
+
+    var isBundledModel: Bool {
+        bundledCompiledURL != nil || bundledPackageURL != nil
+            || bundledArchiveURL != nil
+    }
+
     override init() {
         super.init()
-        if FileManager.default.fileExists(atPath: compiledURL.path) {
+        if isBundledModel
+            || FileManager.default.fileExists(atPath: compiledURL.path) {
             state = .ready
         }
     }
@@ -91,18 +125,33 @@ final class AIDeblurModelManager: NSObject, ObservableObject {
 
     private func loadOrDownload() async throws -> MLModel {
         do {
-            if !FileManager.default.fileExists(atPath: compiledURL.path) {
-                try await downloadArchiveIfNeeded()
-                state = .downloading(0.96)
-                let package = try extractPackage()
-                state = .downloading(0.98)
-                let compiled = try await MLModel.compileModel(at: package)
-                try? FileManager.default.removeItem(at: compiledURL)
-                try FileManager.default.moveItem(at: compiled, to: compiledURL)
+            // الأولوية للنموذج المضمّن داخل التطبيق: لا إنترنت ولا انتظار.
+            let modelURL: URL
+            if let bundled = bundledCompiledURL {
+                modelURL = bundled
+            } else {
+                if !FileManager.default.fileExists(atPath: compiledURL.path) {
+                    let package: URL
+                    if let bundledPackage = bundledPackageURL {
+                        package = bundledPackage
+                    } else if let bundledArchive = bundledArchiveURL {
+                        state = .downloading(0.96)
+                        package = try extractPackage(from: bundledArchive)
+                    } else {
+                        try await downloadArchiveIfNeeded()
+                        state = .downloading(0.96)
+                        package = try extractPackage(from: archiveFileURL)
+                    }
+                    state = .downloading(0.98)
+                    let compiled = try await MLModel.compileModel(at: package)
+                    try? FileManager.default.removeItem(at: compiledURL)
+                    try FileManager.default.moveItem(at: compiled, to: compiledURL)
+                }
+                modelURL = compiledURL
             }
             let config = MLModelConfiguration()
             config.computeUnits = .all   // Neural Engine + GPU + CPU
-            let model = try MLModel(contentsOf: compiledURL, configuration: config)
+            let model = try MLModel(contentsOf: modelURL, configuration: config)
             cachedModel = model
             state = .ready
             return model
@@ -157,12 +206,12 @@ final class AIDeblurModelManager: NSObject, ObservableObject {
 
     /// فك أرشيف Apple Archive وإيجاد مجلد .mlpackage بداخله
     /// (بحث متكرر، فلا نفترض بنية داخلية بعينها).
-    private func extractPackage() throws -> URL {
+    private func extractPackage(from archive: URL) throws -> URL {
         try? FileManager.default.removeItem(at: extractDir)
         try FileManager.default.createDirectory(at: extractDir,
                                                 withIntermediateDirectories: true)
         guard let readStream = ArchiveByteStream.fileStream(
-                path: FilePath(archiveFileURL.path),
+                path: FilePath(archive.path),
                 mode: .readOnly, options: [],
                 permissions: FilePermissions(rawValue: 0o644)),
               let decompressStream = ArchiveByteStream.decompressionStream(

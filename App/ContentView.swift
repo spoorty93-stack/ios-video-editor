@@ -610,7 +610,7 @@ struct ContentView: View {
             if vm.aiUpscale {
                 switch vm.aiModelManager.state {
                 case .notDownloaded:
-                    Text("سيُنزَّل نموذج الذكاء الاصطناعي أول مرة (حوالي 2.5MB) ويُخزَّن على جهازك.")
+                    Text("النموذج مضمّن داخل التطبيق؛ إن غاب من النسخة سيُنزَّل أول مرة (حوالي 2.5MB).")
                         .font(.caption2).foregroundStyle(.secondary)
                 case .downloading(let fraction):
                     ProgressView(value: min(max(fraction, 0), 1)) {
@@ -620,7 +620,9 @@ struct ContentView: View {
                     }
                     .tint(accent)
                 case .ready:
-                    Label("نموذج AI Upscale جاهز على الجهاز",
+                    Label(vm.aiModelManager.isBundledModel
+                          ? "نموذج AI Upscale مضمّن داخل التطبيق وجاهز"
+                          : "نموذج AI Upscale جاهز على الجهاز",
                           systemImage: "checkmark.circle.fill")
                         .font(.caption.bold()).foregroundStyle(accent)
                 case .failed(let message):
@@ -641,7 +643,7 @@ struct ContentView: View {
                 sliderRow(title: "قوة إزالة الغواشة", value: $vm.aiDeblurStrength, range: 0...1)
                 switch vm.deblurModelManager.state {
                 case .notDownloaded:
-                    Text("سيُنزَّل نموذج إزالة الغواشة أول مرة (حوالي 32MB) ويُخزَّن على جهازك.")
+                    Text("النموذج مضمّن داخل التطبيق؛ إن غاب من النسخة سيُنزَّل أول مرة (حوالي 32MB).")
                         .font(.caption2).foregroundStyle(.secondary)
                 case .downloading(let fraction):
                     ProgressView(value: min(max(fraction, 0), 1)) {
@@ -651,7 +653,9 @@ struct ContentView: View {
                     }
                     .tint(accent)
                 case .ready:
-                    Label("نموذج إزالة الغواشة جاهز على الجهاز",
+                    Label(vm.deblurModelManager.isBundledModel
+                          ? "نموذج إزالة الغواشة مضمّن داخل التطبيق وجاهز"
+                          : "نموذج إزالة الغواشة جاهز على الجهاز",
                           systemImage: "checkmark.circle.fill")
                         .font(.caption.bold()).foregroundStyle(accent)
                 case .failed(let message):

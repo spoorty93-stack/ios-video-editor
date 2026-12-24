@@ -6,10 +6,12 @@ import UIKit
 
 /// AI Upscale حقيقي بنموذج Real-ESRGAN General x4v3 (Core ML).
 ///
-/// النموذج لا يُضمَّن في الـIPA؛ يُنزَّل أول استخدام من مستودعه الرسمي
-/// على Hugging Face ‏(singletonstudio/RealESRGAN-General-x4v3-CoreML)،
-/// وتُتحقق بصمات SHA-256 لملفاته كما نشرها المستودع، ثم يُبنى مجلد
-/// .mlpackage ويُجمَّع ويُخزَّن في Application Support.
+/// النموذج مضمّن داخل الـIPA: خطوة في GitHub Actions تنزّله من
+/// مستودعه الرسمي على Hugging Face
+/// ‏(singletonstudio/RealESRGAN-General-x4v3-CoreML) مع تحقق بصمات
+/// SHA-256 إلى App/Models قبل البناء، فيجمّعه Xcode إلى .mlmodelc
+/// داخل حزمة التطبيق ويُستخدم مباشرة دون إنترنت. إن غاب من الحزمة
+/// لأي سبب، يبقى التنزيل أول استخدام fallback كما كان.
 /// النموذج الأصلي Real-ESRGAN من xinntao وآخرين، رخصة BSD-3-Clause.
 /// مدخل النموذج MultiArray ‏1×3×256×256 RGB بقيم 0...1،
 /// والمخرج 1×3×1024×1024 (تكبير 4×).
@@ -67,8 +69,32 @@ final class AIUpscaleModelManager: ObservableObject {
                                           isDirectory: true)
     }
 
+    /// النموذج المجمّع المضمّن داخل حزمة التطبيق (يضعه البناء في
+    /// App/Models فيجمّعه Xcode إلى .mlmodelc في جذر الحزمة).
+    private var bundledCompiledURL: URL? {
+        Bundle.main.url(forResource: "RealESRGANGeneralX4v3",
+                        withExtension: "mlmodelc")
+            ?? Bundle.main.url(forResource: "RealESRGANGeneralX4v3",
+                               withExtension: "mlmodelc",
+                               subdirectory: "Models")
+    }
+
+    /// حزمة النموذج الخام المضمّنة إن وُجدت دون تجميع Xcode لها.
+    private var bundledPackageURL: URL? {
+        Bundle.main.url(forResource: "RealESRGANGeneralX4v3",
+                        withExtension: "mlpackage")
+            ?? Bundle.main.url(forResource: "RealESRGANGeneralX4v3",
+                               withExtension: "mlpackage",
+                               subdirectory: "Models")
+    }
+
+    var isBundledModel: Bool {
+        bundledCompiledURL != nil || bundledPackageURL != nil
+    }
+
     init() {
-        if FileManager.default.fileExists(atPath: compiledURL.path) {
+        if isBundledModel
+            || FileManager.default.fileExists(atPath: compiledURL.path) {
             state = .ready
         }
     }
@@ -97,16 +123,29 @@ final class AIUpscaleModelManager: ObservableObject {
 
     private func loadOrDownload() async throws -> MLModel {
         do {
-            if !FileManager.default.fileExists(atPath: compiledURL.path) {
-                try await downloadPackage()
-                state = .downloading(0.97)
-                let compiled = try await MLModel.compileModel(at: packageURL)
-                try? FileManager.default.removeItem(at: compiledURL)
-                try FileManager.default.moveItem(at: compiled, to: compiledURL)
+            // الأولوية للنموذج المضمّن داخل التطبيق: لا إنترنت ولا انتظار.
+            let modelURL: URL
+            if let bundled = bundledCompiledURL {
+                modelURL = bundled
+            } else {
+                if !FileManager.default.fileExists(atPath: compiledURL.path) {
+                    let sourcePackage: URL
+                    if let bundledPackage = bundledPackageURL {
+                        sourcePackage = bundledPackage
+                    } else {
+                        try await downloadPackage()
+                        sourcePackage = packageURL
+                    }
+                    state = .downloading(0.97)
+                    let compiled = try await MLModel.compileModel(at: sourcePackage)
+                    try? FileManager.default.removeItem(at: compiledURL)
+                    try FileManager.default.moveItem(at: compiled, to: compiledURL)
+                }
+                modelURL = compiledURL
             }
             let config = MLModelConfiguration()
             config.computeUnits = .all   // Neural Engine + GPU + CPU
-            let model = try MLModel(contentsOf: compiledURL, configuration: config)
+            let model = try MLModel(contentsOf: modelURL, configuration: config)
             cachedModel = model
             state = .ready
             return model
