@@ -59,7 +59,7 @@ final class PreviewController: ObservableObject {
         currentTime = 0
         startDisplayLink()
         // إظهار أول إطار دون تشغيل.
-        p.seek(to: CMTime(seconds: 0.05, preferredTimescale: 600))
+        p.seek(to: CMTime(seconds: 0.05, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
     }
 
     func playPause() {

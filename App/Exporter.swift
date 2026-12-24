@@ -3,6 +3,7 @@ import AVFoundation
 import CoreImage
 import CoreMedia
 import UIKit
+import VideoToolbox
 
 struct ExportSettings {
     var sourceURL: URL
@@ -254,8 +255,8 @@ enum Exporter {
             AVVideoAllowFrameReorderingKey: true
         ]
         compression[AVVideoProfileLevelKey] = isHDR
-            ? AVVideoProfileLevel_HEVC_Main10_AutoLevel
-            : AVVideoProfileLevel_HEVC_Main_AutoLevel
+            ? kVTProfileLevel_HEVC_Main10_AutoLevel as String
+            : kVTProfileLevel_HEVC_Main_AutoLevel as String
 
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
