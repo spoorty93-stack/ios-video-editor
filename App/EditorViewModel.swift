@@ -48,6 +48,10 @@ final class PreviewController: ObservableObject {
     var adjustments = Adjustments()
     var smartDolby = false
     var dolbyIntensity: Double = 0.7
+    /// المعاينة تعرض الفيديو الأصلي كما هو عبر AVPlayerLayer؛ الإطار
+    /// المفلتر لا يُصيَّر ولا يغطيها إلا عند اختيار المستخدم فلترًا أو
+    /// تعديلًا فعليًا، ودون أي حدة/تحسين إضافي من عندنا.
+    var showFiltered = false
     private var lastPublishedSecond: Double = -1
     private var lastRenderHostTime: Double = 0
     private var needsFrameUntil: Double = 0
@@ -165,14 +169,20 @@ final class PreviewController: ObservableObject {
             isPlaying = false
         }
         let now = CACurrentMediaTime()
-        let wantsFrame = isPlaying || frame == nil || now < needsFrameUntil
-        // حدّ تصيير الفلاتر إلى ~30 إطارًا/ثانية لتخفيف عبء المعالج والذاكرة.
-        if wantsFrame, now - lastRenderHostTime >= 1.0 / 30.0 {
+        let wantsFrame = showFiltered && (isPlaying || frame == nil || now < needsFrameUntil)
+        // حدّ تصيير الفلاتر إلى ~30 إطارًا/ثانية؛ العتبة بهامش صغير
+        // وختم البداية حتى لا ينخفض المعدل فعليًا إلى ~15.
+        if wantsFrame, now - lastRenderHostTime >= 1.0 / 30.0 - 0.005 {
+            lastRenderHostTime = now
             renderCurrentFrame(force: frame == nil || now < needsFrameUntil)
         }
     }
 
     private func renderCurrentFrame(force: Bool) {
+        guard showFiltered else {
+            if frame != nil { frame = nil; frameTime = -1 }
+            return
+        }
         guard transformLoaded, let player, let output,
               let item = player.currentItem else { return }
         // الزمن الصحيح للإخراج هو زمن العنصر المقابل لزمن المضيف الحالي،
@@ -193,8 +203,9 @@ final class PreviewController: ObservableObject {
             // اتجاه صحيح: preferredTransform بإحداثيات Y لأسفل وCIImage
             // بـ Y لأعلى؛ التطبيق المباشر كان يقلب الفيديو رأسًا على عقب.
             image = VideoProcessor.oriented(image, preferredTransform: transform)
-            // معاينة أوضح: حتى 1080 للضلع الطويل بتصغير Lanczos عالي الجودة.
-            image = VideoProcessor.downscaled(image, maxSide: 1080)
+            // إطار الفلتر حتى 1440 للضلع الطويل (فوق بكسلات الشاشة
+            // الفعلية ~1248) حتى لا يُكبَّر عند العرض فيبدو مغوّشًا.
+            image = VideoProcessor.downscaled(image, maxSide: 1440)
             image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
                                             smartDolby: smartDolby,
                                             dolbyIntensity: dolbyIntensity,
@@ -203,7 +214,8 @@ final class PreviewController: ObservableObject {
                   image.extent.width > 0, image.extent.height > 0 else { return }
             if let cg = VideoProcessor.ciContext.createCGImage(
                 image, from: image.extent, format: .RGBA8,
-                colorSpace: CGColorSpaceCreateDeviceRGB()) {
+                colorSpace: CGColorSpace(name: CGColorSpace.displayP3)
+                    ?? CGColorSpaceCreateDeviceRGB()) {
                 frame = UIImage(cgImage: cg)
                 let shown = displayTime.isValid && !displayTime.isIndefinite
                     ? CMTimeGetSeconds(displayTime)
@@ -252,7 +264,9 @@ final class EditorViewModel: ObservableObject {
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
     @Published var speed: Double = 1.0
-    @Published var aspect: AspectChoice = .original
+    @Published var aspect: AspectChoice = .original {
+        didSet { syncPreview() }
+    }
     @Published var title: String = ""
     @Published var audioURL: URL?
     @Published var audioName: String = ""
@@ -293,7 +307,16 @@ final class EditorViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// هل اختار المستخدم فلترًا/تعديلًا فعليًا؟ إن لا، المعاينة هي
+    /// الفيديو الأصلي كما هو تمامًا دون أي طبقة مفلترة فوقه.
+    var hasUserAdjustments: Bool {
+        (preset.id != "none" && presetIntensity > 0.01)
+            || adjustments != Adjustments()
+            || smartDolby
+    }
+
     private func syncPreview() {
+        preview.showFiltered = hasUserAdjustments
         preview.preset = preset
         preview.presetIntensity = presetIntensity
         preview.adjustments = adjustments
@@ -302,28 +325,25 @@ final class EditorViewModel: ObservableObject {
         preview.refreshFrame()
     }
 
-    /// وصف دقة الإخراج المتوقعة لعرضه في لوحة التصدير.
+    /// وصف دقة الإخراج الفعلية (نفس حساب التصدير) لعرضه دائمًا.
     var exportResolutionText: String {
         guard sourceInfo.width > 0, sourceInfo.height > 0 else { return "" }
-        var maxSide = exportQuality.maxSide
-        if fps > 60 { maxSide = min(maxSide, 2560) }
-        var w = CGFloat(sourceInfo.width)
-        var h = CGFloat(sourceInfo.height)
-        let scale = min(1, maxSide / max(w, h))
-        w *= scale; h *= scale
-        if let ratio = aspect.ratio {
-            if w / h > ratio { w = h * ratio } else { h = w / ratio }
+        if preserveOriginal {
+            return "نسخ أصلي: \(sourceInfo.width)×\(sourceInfo.height)"
         }
-        let label = exportQuality == .original && scale >= 1 && aspect == .original
-            ? "الدقة الأصلية كاملة"
-            : "دقة الإخراج"
-        return "\(label): \(Int(w.rounded()))×\(Int(h.rounded())) • \(fps) fps ثابت"
+        let size = Exporter.outputSize(source: sourceInfo, aspect: aspect,
+                                       quality: exportQuality, fps: fps)
+        return "الإخراج \(Int(size.width))×\(Int(size.height)) • \(aspect.rawValue) • \(fps) fps ثابت"
     }
 
     func loadVideo(url: URL) {
         loadGeneration += 1
         let generation = loadGeneration
         sourceURL = url
+        // كل فيديو جديد يبدأ بنسبة أبعاده الأصلية دائمًا؛ لا تبقى نسبة
+        // قالب/مربع سابق لاصقة فتُحفظ مربعة دون اختيار صريح.
+        aspect = .original
+        sourceInfo = SourceInfo()
         exportedURL = nil
         savedToPhotos = false
         statusMessage = "جارٍ فحص الفيديو…"
@@ -362,7 +382,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func export() {
-        guard let sourceURL, !isExporting else { return }
+        guard let sourceURL, !isExporting,
+              sourceInfo.width > 0, sourceInfo.height > 0 else { return }
         if trimEnd - trimStart < 0.2 {
             statusMessage = "مدة القص قصيرة جدًا."
             return

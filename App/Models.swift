@@ -37,7 +37,7 @@ struct ColorPreset: Identifiable, Equatable {
     var highlights: Double = 0 // -1...1
 
     static let all: [ColorPreset] = [
-        ColorPreset(id: "none", name: "بدون فلتر", saturation: 1.00, contrast: 1.00, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.18, dehaze: 0.00),
+        ColorPreset(id: "none", name: "بدون فلتر", saturation: 1.00, contrast: 1.00, brightness: 0.00, temperature: 0.00, vibrance: 0.00, sharpness: 0.00, dehaze: 0.00),
         ColorPreset(id: "authentic", name: "أصيل", saturation: 0.92, contrast: 1.10, brightness: -0.01, temperature: 0.06, vibrance: 0.04, sharpness: 0.50, dehaze: 0.35, vignette: 0.25),
         ColorPreset(id: "vivid-pro", name: "حيوي احترافي", saturation: 1.16, contrast: 1.12, brightness: 0.01, temperature: 0.03, vibrance: 0.38, sharpness: 0.60, dehaze: 0.50),
         ColorPreset(id: "vivid", name: "حيوي", saturation: 1.18, contrast: 1.10, brightness: 0.01, temperature: 0.04, vibrance: 0.35, sharpness: 0.55, dehaze: 0.45),
@@ -61,12 +61,12 @@ struct ColorPreset: Identifiable, Equatable {
 struct Adjustments: Equatable {
     var sharpness: Double = 0.0      // 0...1 إضافية
     var dehaze: Double = 0.0         // 0...1 إضافية
-    var microContrast: Double = 0.3  // 0...1
+    var microContrast: Double = 0.0  // 0...1
     var saturation: Double = 1.0     // 0.5...1.5 مضاعف
     var temperature: Double = 0.0    // -1...1
     var shadows: Double = 0.0        // -1...1
     var highlights: Double = 0.0     // -1...1
-    var denoise: Double = 0.10       // 0...1
+    var denoise: Double = 0.0       // 0...1
 }
 
 enum AspectChoice: String, CaseIterable, Identifiable {
@@ -117,6 +117,15 @@ enum ExportQuality: String, CaseIterable, Identifiable {
         case .hd720: return 1280
         case .fullHD: return 1920
         case .original: return 3840
+        }
+    }
+    /// سقف عدد البكسلات حتى تخرج النسب المقصوصة (9:16/1:1) بدقة
+    /// كاملة مثل 1080×1920 و1440×1440 بدل أبعاد صغيرة مغوّشة.
+    var maxPixels: CGFloat {
+        switch self {
+        case .hd720: return 921_600
+        case .fullHD: return 2_073_600
+        case .original: return 8_294_400
         }
     }
 }

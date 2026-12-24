@@ -166,7 +166,7 @@ enum VideoProcessor {
         }
 
         // 7) حدة ذكية أخيرًا، بشدة معتدلة لتجنب الهالات.
-        let sharp = clamp(pSharpness + adj.sharpness + 0.12, 0, 1.6)
+        let sharp = clamp(pSharpness + adj.sharpness, 0, 1.6) // لا حدة أساسية مضافة؛ الأصلي يبقى كما هو
         if sharp > 0.01 {
             image = apply("CISharpenLuminance", to: image, [
                 kCIInputSharpnessKey: clamp(sharp * 0.8, 0, 1.2)

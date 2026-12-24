@@ -164,23 +164,25 @@ enum Exporter {
         return FileManager.default.temporaryDirectory.appendingPathComponent(name)
     }
 
-    /// حجم الإخراج بحد أقصى للضلع الطويل حسب الدقة المختارة،
-    /// ويقصّ من المنتصف لنسب الأبعاد المطلوبة. الأبعاد زوجية دائمًا لمتطلبات HEVC.
-    private static func renderSize(source: SourceInfo, aspect: AspectChoice, maxSide: CGFloat = 1920) -> CGSize {
-        var w = CGFloat(max(2, source.width))
-        var h = CGFloat(max(2, source.height))
-        let scale = min(1, maxSide / max(w, h))
-        w *= scale; h *= scale
+    /// أبعاد الإخراج الفعلية: تُقصّ منطقة نسبة الأبعاد من المصدر أولًا
+    /// ثم تُصغَّر بسقفَي ضلع وبكسلات معًا، فتخرج 9:16 من مصدر أفقي
+    /// 1080×1920 كاملة (لا 608×1080 مغوّشة)، والعمودي الأصلي 1080×1920.
+    /// مصدر حقيقة واحد للتصدير وللنص المعروض في الواجهة.
+    static func outputSize(source: SourceInfo, aspect: AspectChoice,
+                           quality: ExportQuality, fps: Int) -> CGSize {
+        var cropW = CGFloat(max(2, source.width))
+        var cropH = CGFloat(max(2, source.height))
         if let ratio = aspect.ratio {
-            let current = w / h
-            if current > ratio {
-                w = h * ratio
-            } else {
-                h = w / ratio
-            }
+            if cropW / cropH > ratio { cropW = cropH * ratio }
+            else { cropH = cropW / ratio }
         }
-        func even(_ v: CGFloat) -> CGFloat { max(2, (v / 2).rounded() * 2) }
-        return CGSize(width: even(w), height: even(h))
+        var maxSide = quality.maxSide
+        if fps > 60 { maxSide = min(maxSide, 2560) }
+        let scale = min(1, maxSide / max(cropW, cropH),
+                        (quality.maxPixels / (cropW * cropH)).squareRoot())
+        func evenFloor(_ v: CGFloat) -> CGFloat { max(2, (v / 2).rounded(.down) * 2) }
+        return CGSize(width: evenFloor(cropW * scale),
+                      height: evenFloor(cropH * scale))
     }
 
     private static func filteredExport(settings: ExportSettings,
@@ -213,10 +215,8 @@ enum Exporter {
         // الافتراضي 1080p60 لمصدر 4K؛ «الأصلية» خيار متاح حتى 4K
         // عند 30/60fps. الحد الوحيد عند 120fps (2560) لحماية ذاكرة
         // أجهزة مثل iPhone 11 Pro Max من قتل النظام للتطبيق.
-        var maxSide = settings.exportQuality.maxSide
-        if fps > 60 { maxSide = min(maxSide, 2560) }
-        let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect,
-                              maxSide: maxSide)
+        let size = outputSize(source: settings.sourceInfo, aspect: settings.aspect,
+                              quality: settings.exportQuality, fps: fps)
         // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
         let isHDR = settings.smartDolby || settings.sourceInfo.isHDR
 
@@ -227,45 +227,35 @@ enum Exporter {
         guard let videoTrack = composition.tracks(withMediaType: .video).first else {
             throw ExportError.noVideoTrack
         }
-        // قراءة BGRA دائمًا: طلب 64RGBAHalf من القارئ يفشل مع مصادر
-        // Dolby Vision/HDR على بعض الأجهزة. التحويل إلى 10-bit يتم عند الكتابة.
-        let readerPixelFormat: OSType = kCVPixelFormatType_32BGRA
+        // قراءة بالدقة الكاملة وبصيغة YCbCr الأصلية للمرمّز (420):
+        // لا تصغير عند فك الترميز ولا تحويل BGRA 8-بت، فيصل Lanczos
+        // بالإطار 4K الكامل ويصغّر مرة واحدة بأقصى حدة. إطار 4K بصيغة
+        // 420 ≈ 12.4MB، أصغر من BGRA مصغّر 2560 سابقًا، فالذاكرة آمنة.
+        // مصادر HDR تُقرأ 10-بت حتى لا تُقتطع قبل كتابة Main10.
+        let readerPixelFormat: OSType = settings.sourceInfo.isHDR
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // 64RGBAHalf فقط لمسار HDR؛ مع autoreleasepool لكل إطار يبقى
         // استهلاك الذاكرة محدودًا حتى عند الدقة الأصلية.
         let writerPixelFormat: OSType = isHDR
             ? kCVPixelFormatType_64RGBAHalf
             : kCVPixelFormatType_32BGRA
-        // جودة التصغير (المسار المعتاد: مصدر 4K ← إخراج 1080p60):
-        // لا نطلب من القارئ التصغير مباشرة إلى حجم الإخراج، لأن مصغّر
-        // فك الترميز أقل جودة من Lanczos. بدلًا من ذلك نقرأ بإفراط
-        // عيّنة (supersampling): حتى 2560 للضلع الطويل، ثم يُصغَّر
-        // الإطار إلى الإخراج بـ Lanczos في process(). هذا قريب جدًا من
-        // جودة التصغير من الإطار 4K الكامل، لكن بذاكرة أقل بكثير
-        // (إطار BGRA ‏2560×1440 ≈ 15MB مقابل 33MB لـ4K) فلا يعرّض
-        // iPhone 11 Pro Max لقتل النظام، خاصة مع autoreleasepool لكل
-        // إطار وإيقاف المعاينة أثناء التصدير.
-        // الأبعاد هنا قبل تطبيق اتجاه المصدر، لذا تُبدَّل عند الدوران.
-        let outputLongest = max(size.width, size.height)
-        // إفراط عيّنة 4/3 حتى سقف 2560؛ وعند إخراج كبير أصلًا (الأصلية
-        // 4K) نقرأ بالحجم الكامل دون أي تصغير عند فك الترميز.
-        let readerMaxSide = outputLongest >= 2560
-            ? outputLongest
-            : min(2560, outputLongest * 4 / 3)
-        let orientedReaderSize = renderSize(source: settings.sourceInfo,
-                                            aspect: .original, maxSide: readerMaxSide)
-        let rotated = abs(transformBox.b) > 0.5 || abs(transformBox.c) > 0.5
-        let rawReaderWidth = Int(rotated ? orientedReaderSize.height : orientedReaderSize.width)
-        let rawReaderHeight = Int(rotated ? orientedReaderSize.width : orientedReaderSize.height)
-        // لا تصغير عند فك الترميز إلا إذا كانت دقة القراءة أصغر فعلًا من
-        // المصدر؛ التصغير غير الضروري يفقد الوضوح.
         var readerSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat,
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
+        // سقف قراءة فقط لمصادر أكبر من 4K أو معدل >60fps لحماية الذاكرة.
         let sourceLongest = max(settings.sourceInfo.width, settings.sourceInfo.height)
-        if max(orientedReaderSize.width, orientedReaderSize.height) < CGFloat(sourceLongest) - 1 {
-            readerSettings[kCVPixelBufferWidthKey as String] = max(2, rawReaderWidth)
-            readerSettings[kCVPixelBufferHeightKey as String] = max(2, rawReaderHeight)
+        let readerCap: CGFloat = fps > 60 ? 2560 : 3840
+        if CGFloat(sourceLongest) > readerCap {
+            let capScale = readerCap / CGFloat(sourceLongest)
+            let orientedW = CGFloat(settings.sourceInfo.width) * capScale
+            let orientedH = CGFloat(settings.sourceInfo.height) * capScale
+            let rotated = abs(transformBox.b) > 0.5 || abs(transformBox.c) > 0.5
+            readerSettings[kCVPixelBufferWidthKey as String] =
+                max(2, Int((rotated ? orientedH : orientedW).rounded()))
+            readerSettings[kCVPixelBufferHeightKey as String] =
+                max(2, Int((rotated ? orientedW : orientedH).rounded()))
         }
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack,
                                                    outputSettings: readerSettings)
@@ -298,11 +288,10 @@ enum Exporter {
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = false
 
-        // بتريت عالٍ قريب من الأصل: ~0.15 بت/بكسل/إطار HEVC
-        // (1080p60 ≈ 18.7Mbps ضمن نطاق 16-20 المطلوب، ‏4K30 ≈ 37Mbps،
-        // ‏4K60 ≈ 60Mbps كحد أقصى).
-        let bitrate = Int(min(60_000_000, max(8_000_000,
-            Double(size.width * size.height) * Double(fps) * 0.15)))
+        // بتريت عالٍ: ~0.22 بت/بكسل/إطار HEVC (1080p60 ≈ 27.4Mbps،
+        // ‏4K30 ≈ 54.7Mbps) حتى لا ينعّم المرمّز التفاصيل في الحركة.
+        let bitrate = Int(min(90_000_000, max(8_000_000,
+            Double(size.width * size.height) * Double(fps) * 0.22)))
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
@@ -319,6 +308,15 @@ enum Exporter {
             AVVideoHeightKey: Int(size.height),
             AVVideoCompressionPropertiesKey: compression
         ]
+        if !isHDR {
+            // وسم ألوان SDR صريح 709 حتى لا يغسل المشغّل التباين
+            // بافتراض مصفوفة/نطاق خاطئين فيُقرأ كغشاوة.
+            videoSettings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        }
         if isHDR {
             let transfer = (!settings.smartDolby && settings.sourceInfo.transferFunction == "HLG")
                 ? AVVideoTransferFunction_ITU_R_2100_HLG
@@ -404,7 +402,7 @@ enum Exporter {
         let renderRect = CGRect(origin: .zero, size: size)
         let colorSpace: CGColorSpace = isHDR
             ? (CGColorSpace(name: CGColorSpace.itur_2100_PQ) ?? CGColorSpaceCreateDeviceRGB())
-            : CGColorSpaceCreateDeviceRGB()
+            : (CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB())
         let maxFrames = Int64(outputDuration * Double(fps)) + Int64(fps)
         let frameStep = 1.0 / Double(fps)
         var nextOutTime = 0.0
@@ -472,21 +470,33 @@ enum Exporter {
             // بإحداثيات Y لأسفل، وتطبيقه مباشرة على CIImage (Y لأعلى)
             // كان يقلب الناتج. oriented() يقترنه بانعكاس Y.
             image = VideoProcessor.oriented(image, preferredTransform: transformBox)
-            // ملء الإطار مع قصّ من المنتصف لنسبة الأبعاد المطلوبة.
-            // التصغير بـ Lanczos عالي الجودة للحفاظ على الوضوح.
-            let scale = max(size.width / image.extent.width,
-                            size.height / image.extent.height)
-            if scale < 0.999 {
+            // قصّ منطقة نسبة الأبعاد من المنتصف بدقة المصدر الكاملة
+            // أولًا، ثم تصغير Lanczos واحد مباشرة إلى الإخراج؛ هكذا لا
+            // يتجاوز المقياس 1 أبدًا ولا يحدث تكبير مغوّش للقوالب.
+            let targetRatio = size.width / size.height
+            let extent = image.extent
+            var cropRect = extent
+            if extent.width / extent.height > targetRatio {
+                let w = extent.height * targetRatio
+                cropRect = CGRect(x: extent.origin.x + (extent.width - w) / 2,
+                                  y: extent.origin.y, width: w, height: extent.height)
+            } else {
+                let h = extent.width / targetRatio
+                cropRect = CGRect(x: extent.origin.x,
+                                  y: extent.origin.y + (extent.height - h) / 2,
+                                  width: extent.width, height: h)
+            }
+            image = image.cropped(to: cropRect)
+            let scale = size.width / cropRect.width
+            if abs(scale - 1) > 0.001 {
                 image = image.applyingFilter("CILanczosScaleTransform", parameters: [
                     kCIInputScaleKey: scale,
                     kCIInputAspectRatioKey: 1.0
                 ])
-            } else if abs(scale - 1) > 0.001 {
-                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
-            let dx = (size.width - image.extent.width) / 2 - image.extent.origin.x
-            let dy = (size.height - image.extent.height) / 2 - image.extent.origin.y
-            image = image.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+            image = image.transformed(by: CGAffineTransform(
+                translationX: -image.extent.origin.x,
+                y: -image.extent.origin.y))
             image = image.cropped(to: renderRect)
             image = VideoProcessor.filtered(image, preset: settings.preset,
                                             adj: settings.adjustments,
@@ -498,8 +508,8 @@ enum Exporter {
             // بالحجم الكامل حتى لا تُضخَّم حدة الفلاتر.
             if scale < 0.999 {
                 image = image.applyingFilter("CIUnsharpMask", parameters: [
-                    kCIInputRadiusKey: 1.2,
-                    kCIInputIntensityKey: 0.22
+                    kCIInputRadiusKey: 1.0,
+                    kCIInputIntensityKey: 0.25
                 ]).cropped(to: renderRect)
             }
             if let title {

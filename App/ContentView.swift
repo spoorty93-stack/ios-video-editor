@@ -29,6 +29,7 @@ enum EditorTool: String, CaseIterable, Identifiable {
 /// حتى لو تأخر/فشل استخراج الإطار المفلتر فوقها.
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer?
+    var gravity: AVLayerVideoGravity = .resizeAspect
 
     final class PlayerUIView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
@@ -59,7 +60,7 @@ struct PlayerLayerView: UIViewRepresentable {
         if view.playerLayer.player !== player {
             view.playerLayer.player = player
         }
-        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.videoGravity = gravity
     }
 }
 
@@ -80,8 +81,8 @@ struct ContentView: View {
             // تخطيط ملء الشاشة محسوب من حجم الشاشة الفعلي:
             // المعاينة تأخذ كل الارتفاع المتبقي (ليست مربعًا ثابتًا)،
             // ولوحة الأدوات مدمجة لا تزاحمها.
-            let panelHeight = min(196, max(152, geo.size.height * 0.215))
-            let chromeHeight: CGFloat = 48 + 96 + panelHeight + 22 + 60
+            let panelHeight = min(176, max(140, geo.size.height * 0.20))
+            let chromeHeight: CGFloat = 48 + 88 + panelHeight + 22 + 60
             let previewHeight = vm.sourceURL == nil
                 ? max(280, geo.size.height - 48 - 22 - 60)
                 : max(260, geo.size.height - chromeHeight)
@@ -93,7 +94,7 @@ struct ContentView: View {
                     .frame(width: geo.size.width, height: previewHeight)
                 if vm.sourceURL != nil {
                     transportAndTimeline
-                        .frame(height: 96)
+                        .frame(height: 88)
                     toolPanel
                         .frame(height: panelHeight)
                 }
@@ -196,68 +197,98 @@ struct ContentView: View {
     private var filteredFrameIsFresh: Bool {
         guard vm.preview.frame != nil, vm.preview.frameTime >= 0 else { return false }
         if vm.isExporting { return true }
-        if vm.preview.isPlaying { return true }
+        if vm.preview.isPlaying {
+            return abs(vm.preview.frameTime - vm.preview.currentTime) < 0.5
+        }
         return abs(vm.preview.frameTime - vm.preview.currentTime) < 0.75
     }
 
+    /// نسبة إطار المعاينة = نسبة الإخراج الفعلية، فما يراه المستخدم
+    /// هو ما سيُحفظ (أصلي افتراضيًا، لا مربع).
+    private var previewRatio: CGFloat {
+        if let ratio = vm.aspect.ratio { return ratio }
+        guard vm.sourceInfo.width > 0, vm.sourceInfo.height > 0 else { return 9.0 / 16.0 }
+        return CGFloat(vm.sourceInfo.width) / CGFloat(vm.sourceInfo.height)
+    }
+
     private var previewArea: some View {
-        ZStack {
-            Color.black
-            // الأساس: فيديو حقيقي دائمًا عند وجود مصدر.
-            PlayerLayerView(player: vm.preview.player)
-            if filteredFrameIsFresh, let frame = vm.preview.frame {
-                Image(uiImage: frame)
-                    .resizable()
-                    .scaledToFit()
-            }
-            if vm.sourceURL == nil {
-                emptyState
-            } else if vm.preview.player == nil, !vm.isExporting, vm.preview.frame == nil {
-                VStack(spacing: 8) {
-                    ProgressView()
-                    Text("جارٍ تحميل المعاينة…").foregroundStyle(.secondary)
+        GeometryReader { geo in
+            let ratio = previewRatio
+            let innerW = min(geo.size.width, geo.size.height * ratio)
+            let innerH = innerW / ratio
+            ZStack {
+                Color.black
+                // الأساس: الفيديو الأصلي كما هو عبر AVPlayerLayer،
+                // داخل إطار بنسبة الإخراج. عند نسبة مقصوصة يملأ الإطار
+                // (قصّ مركزي مطابق للتصدير)، وعند الأصلي يعرض كاملًا.
+                PlayerLayerView(player: vm.preview.player,
+                                gravity: vm.aspect == .original
+                                    ? .resizeAspect : .resizeAspectFill)
+                    .frame(width: innerW, height: innerH)
+                    .clipped()
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2)
+                            .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                            .frame(width: innerW, height: innerH)
+                    )
+                // إطار الفلتر فقط عند اختيار المستخدم تعديلًا فعليًا.
+                if filteredFrameIsFresh, let frame = vm.preview.frame {
+                    Image(uiImage: frame)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                        .frame(width: innerW, height: innerH)
+                        .clipped()
                 }
-            }
-            // شارات علوية
-            VStack {
-                HStack(spacing: 8) {
-                    if vm.smartDolby {
-                        chip("Dolby Vision ذكي", color: accent)
+                if vm.sourceURL == nil {
+                    emptyState
+                } else if vm.preview.player == nil, !vm.isExporting, vm.preview.frame == nil {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("جارٍ تحميل المعاينة…").foregroundStyle(.secondary)
                     }
-                    if vm.preserveOriginal {
-                        chip("حفاظ على الأصلي", color: .orange)
+                }
+                VStack {
+                    HStack(spacing: 8) {
+                        if vm.smartDolby {
+                            chip("Dolby Vision ذكي", color: accent)
+                        }
+                        if vm.preserveOriginal {
+                            chip("حفاظ على الأصلي", color: .orange)
+                        }
+                        Spacer()
+                        if vm.sourceURL != nil, !vm.exportResolutionText.isEmpty {
+                            chip(vm.exportResolutionText, color: .white)
+                        }
                     }
                     Spacer()
-                    if vm.sourceURL != nil {
-                        chip(vm.aspect.rawValue, color: .white)
+                    if !vm.title.trimmingCharacters(in: .whitespaces).isEmpty, !vm.isExporting {
+                        Text(vm.title)
+                            .font(.headline.bold())
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.8), radius: 6, y: 2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 14)
                     }
                 }
-                Spacer()
-                if !vm.title.trimmingCharacters(in: .whitespaces).isEmpty, !vm.isExporting {
-                    Text(vm.title)
-                        .font(.headline.bold())
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.8), radius: 6, y: 2)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
+                .padding(10)
+                if vm.isExporting {
+                    Color.black.opacity(0.45)
+                    VStack(spacing: 10) {
+                        ProgressView(value: min(max(vm.exportProgress, 0), 1))
+                            .progressViewStyle(.circular)
+                            .tint(accent)
+                            .scaleEffect(1.4)
+                        Text(String(format: "جارٍ التصدير… %.0f%%", vm.exportProgress * 100))
+                            .font(.subheadline.bold())
+                        Text("ابقَ داخل التطبيق حتى ينتهي")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-            .padding(10)
-            if vm.isExporting {
-                Color.black.opacity(0.45)
-                VStack(spacing: 10) {
-                    ProgressView(value: min(max(vm.exportProgress, 0), 1))
-                        .progressViewStyle(.circular)
-                        .tint(accent)
-                        .scaleEffect(1.4)
-                    Text(String(format: "جارٍ التصدير… %.0f%%", vm.exportProgress * 100))
-                        .font(.subheadline.bold())
-                    Text("ابقَ داخل التطبيق حتى ينتهي")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .clipped()
     }
