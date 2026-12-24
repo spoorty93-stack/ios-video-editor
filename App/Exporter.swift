@@ -18,6 +18,7 @@ struct ExportSettings {
     var audioVolume: Double
     var muteOriginal: Bool
     var fps: Int
+    var exportQuality: ExportQuality = .fullHD
     var preserveOriginal: Bool
     /// معالجة ذكية بأسلوب Dolby Vision وتصدير HDR10/PQ. لا تولّد بيانات
     /// Dolby Vision ديناميكية حقيقية (غير متاحة عبر AVFoundation).
@@ -162,9 +163,9 @@ enum Exporter {
         return FileManager.default.temporaryDirectory.appendingPathComponent(name)
     }
 
-    /// حجم الإخراج: يحافظ على أبعاد المصدر (بحد أقصى 3840 للضلع الطويل)،
+    /// حجم الإخراج بحد أقصى للضلع الطويل حسب الدقة المختارة،
     /// ويقصّ من المنتصف لنسب الأبعاد المطلوبة. الأبعاد زوجية دائمًا لمتطلبات HEVC.
-    private static func renderSize(source: SourceInfo, aspect: AspectChoice, maxSide: CGFloat = 3840) -> CGSize {
+    private static func renderSize(source: SourceInfo, aspect: AspectChoice, maxSide: CGFloat = 1920) -> CGSize {
         var w = CGFloat(max(2, source.width))
         var h = CGFloat(max(2, source.height))
         let scale = min(1, maxSide / max(w, h))
@@ -208,9 +209,13 @@ enum Exporter {
         let safeSpeed = settings.speed.isFinite ? min(max(settings.speed, 0.1), 4) : 1
         let outputDuration = max(0.1, (settings.trimEnd - settings.trimStart) / safeSpeed)
         let fps = min(max(1, settings.fps), 120)
-        // 120fps بدقة 4K يفشل/يستنزف الذاكرة على كثير من الأجهزة؛ حدّ آمن.
+        // حدود ذاكرة آمنة لجهاز بذاكرة محدودة (iPhone 11 Pro Max):
+        // الافتراضي 1080p، والأصلية 4K عند 30fps فقط، وتُحدّ عند 60/120.
+        var maxSide = settings.exportQuality.maxSide
+        if fps > 60 { maxSide = min(maxSide, 1920) }
+        else if fps > 30 { maxSide = min(maxSide, 2560) }
         let size = renderSize(source: settings.sourceInfo, aspect: settings.aspect,
-                              maxSide: fps > 60 ? 2560 : 3840)
+                              maxSide: maxSide)
         // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
         let isHDR = settings.smartDolby || settings.sourceInfo.isHDR
 
@@ -224,11 +229,23 @@ enum Exporter {
         // قراءة BGRA دائمًا: طلب 64RGBAHalf من القارئ يفشل مع مصادر
         // Dolby Vision/HDR على بعض الأجهزة. التحويل إلى 10-bit يتم عند الكتابة.
         let readerPixelFormat: OSType = kCVPixelFormatType_32BGRA
+        // 64RGBAHalf فقط لمسار HDR وبعد حدّ الدقة أعلاه (1080p افتراضيًا)،
+        // فحجم الإطار الواحد محدود ولا يستنزف الذاكرة كما في 4K.
         let writerPixelFormat: OSType = isHDR
             ? kCVPixelFormatType_64RGBAHalf
             : kCVPixelFormatType_32BGRA
+        // تصغير عند فك الترميز نفسه: لا نستلم إطارات 4K كاملة في الذاكرة
+        // ثم نصغّرها. الأبعاد هنا قبل تطبيق اتجاه المصدر، لذا تُبدَّل عند الدوران.
+        let orientedReaderSize = renderSize(source: settings.sourceInfo,
+                                            aspect: .original, maxSide: maxSide)
+        let rotated = abs(transformBox.b) > 0.5 || abs(transformBox.c) > 0.5
+        let rawReaderWidth = Int(rotated ? orientedReaderSize.height : orientedReaderSize.width)
+        let rawReaderHeight = Int(rotated ? orientedReaderSize.width : orientedReaderSize.height)
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat
+            kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat,
+            kCVPixelBufferWidthKey as String: max(2, rawReaderWidth),
+            kCVPixelBufferHeightKey as String: max(2, rawReaderHeight),
+            kCVPixelBufferMetalCompatibilityKey as String: true
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw ExportError.readerFailed("تعذّرت إضافة مخرج الفيديو.") }
@@ -259,8 +276,8 @@ enum Exporter {
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = false
 
-        let bitrate = Int(min(60_000_000, max(8_000_000,
-            Double(size.width * size.height) * Double(fps) * 0.12)))
+        let bitrate = Int(min(35_000_000, max(4_000_000,
+            Double(size.width * size.height) * Double(fps) * 0.08)))
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
@@ -299,7 +316,9 @@ enum Exporter {
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: writerPixelFormat,
                 kCVPixelBufferWidthKey as String: Int(size.width),
-                kCVPixelBufferHeightKey as String: Int(size.height)
+                kCVPixelBufferHeightKey as String: Int(size.height),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
             ])
 
         var audioInput: AVAssetWriterInput?
@@ -330,14 +349,25 @@ enum Exporter {
         if let audioOutput, let audioInput {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                while let sample = audioOutput.copyNextSampleBuffer() {
-                    // لا تنتظر للأبد إن فشل الكاتب (تعليق يقتله النظام ككراش).
-                    while !audioInput.isReadyForMoreMediaData {
-                        if writer.status == .failed || writer.status == .cancelled { break }
-                        Thread.sleep(forTimeInterval: 0.005)
+                var keepGoing = true
+                while keepGoing {
+                    autoreleasepool {
+                        guard let sample = audioOutput.copyNextSampleBuffer() else {
+                            keepGoing = false
+                            return
+                        }
+                        var waited = 0.0
+                        while !audioInput.isReadyForMoreMediaData {
+                            if writer.status == .failed || writer.status == .cancelled
+                                || waited > 10 {
+                                keepGoing = false
+                                return
+                            }
+                            Thread.sleep(forTimeInterval: 0.005)
+                            waited += 0.005
+                        }
+                        if !audioInput.append(sample) { keepGoing = false }
                     }
-                    if writer.status == .failed || writer.status == .cancelled { break }
-                    if !audioInput.append(sample) { break }
                 }
                 audioInput.markAsFinished()
                 group.leave()
@@ -357,8 +387,11 @@ enum Exporter {
         var lastProgress = -1.0
         var frameIndex: Int64 = 0
 
-        func appendFrame(_ image: CIImage, at seconds: Double) {
+        func appendFrame(_ image: CIImage, at seconds: Double) throws {
             guard frameIndex < maxFrames else { return }
+            if writer.status == .failed {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "خطأ غير معروف")
+            }
             var buffer: CVPixelBuffer?
             if let pool = adaptor.pixelBufferPool {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
@@ -369,22 +402,35 @@ enum Exporter {
                     kCVPixelBufferPixelFormatTypeKey as String: writerPixelFormat,
                     kCVPixelBufferWidthKey as String: Int(size.width),
                     kCVPixelBufferHeightKey as String: Int(size.height),
-                    kCVPixelBufferMetalCompatibilityKey as String: true
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
                 ]
                 CVPixelBufferCreate(nil, Int(size.width), Int(size.height),
                                     writerPixelFormat, attrs as CFDictionary, &buffer)
             }
-            guard let pixelBuffer = buffer else { return }
-            VideoProcessor.ciContext.render(image, to: pixelBuffer,
-                                            bounds: renderRect, colorSpace: colorSpace)
+            guard let pixelBuffer = buffer else {
+                throw ExportError.writerFailed("تعذّر تخصيص إطار للإخراج (ذاكرة غير كافية؟ جرّب دقة 1080p أو 720p).")
+            }
+            VideoProcessor.exportContext.render(image, to: pixelBuffer,
+                                                bounds: renderRect, colorSpace: colorSpace)
+            var waited = 0.0
             while !videoInput.isReadyForMoreMediaData {
-                if writer.status == .failed || writer.status == .cancelled { return }
+                if writer.status == .failed || writer.status == .cancelled {
+                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "خطأ غير معروف")
+                }
+                if waited > 15 {
+                    throw ExportError.writerFailed("توقف المرمّز عن الاستجابة. جرّب دقة أقل أو معدل إطارات أقل.")
+                }
                 Thread.sleep(forTimeInterval: 0.005)
+                waited += 0.005
             }
             // زمن عرض عقلاني دقيق: إطار رقم n عند n/fps تمامًا (CFR حقيقي).
             let time = CMTime(value: frameIndex, timescale: CMTimeScale(fps))
             frameIndex += 1
-            _ = adaptor.append(pixelBuffer, withPresentationTime: time)
+            guard adaptor.append(pixelBuffer, withPresentationTime: time) else {
+                throw ExportError.writerFailed(writer.error?.localizedDescription
+                    ?? "رفض الكاتب إطارًا. جرّب دقة 1080p أو 720p.")
+            }
             let p = min(1, seconds / outputDuration)
             if p - lastProgress > 0.02 {
                 lastProgress = p
@@ -424,40 +470,70 @@ enum Exporter {
             return image
         }
 
-        while let sample = videoOutput.copyNextSampleBuffer() {
-            if writer.status == .failed || writer.status == .cancelled { break }
-            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-            guard pts.isFinite, pts >= 0 else { continue }
-            guard let image = process(sample) else { continue }
-            // املأ الفجوات بتكرار الإطار السابق حتى زمن هذا الإطار.
-            while nextOutTime < pts - frameStep * 0.5, let last = lastImage {
-                appendFrame(last, at: nextOutTime)
+        do {
+            var reading = true
+            while reading {
+                // تحرير كل إطار ووسائط Core Image فورًا بدل تراكمها في الذاكرة
+                // حتى نهاية الحلقة (سبب رئيسي لقتْل النظام للتطبيق عند التصدير).
+                try autoreleasepool {
+                    guard let sample = videoOutput.copyNextSampleBuffer() else {
+                        reading = false
+                        return
+                    }
+                    if writer.status == .failed || writer.status == .cancelled {
+                        reading = false
+                        return
+                    }
+                    let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+                    guard pts.isFinite, pts >= 0 else { return }
+                    guard let image = process(sample) else { return }
+                    while nextOutTime < pts - frameStep * 0.5, let last = lastImage {
+                        try appendFrame(last, at: nextOutTime)
+                        nextOutTime += frameStep
+                    }
+                    if nextOutTime <= pts + frameStep * 0.5 {
+                        try appendFrame(image, at: nextOutTime)
+                        nextOutTime += frameStep
+                    }
+                    lastImage = image
+                }
+            }
+            while nextOutTime < outputDuration, let last = lastImage {
+                try autoreleasepool {
+                    try appendFrame(last, at: nextOutTime)
+                }
                 nextOutTime += frameStep
             }
-            if nextOutTime <= pts + frameStep * 0.5 {
-                appendFrame(image, at: nextOutTime)
-                nextOutTime += frameStep
-            }
-            lastImage = image
+        } catch {
+            lastImage = nil
+            reader.cancelReading()
+            writer.cancelWriting()
+            group.wait()
+            try? FileManager.default.removeItem(at: outURL)
+            throw error
         }
-        // أكمل حتى نهاية المدة المطلوبة.
-        while nextOutTime < outputDuration, let last = lastImage {
-            appendFrame(last, at: nextOutTime)
-            nextOutTime += frameStep
-        }
+        lastImage = nil
         videoInput.markAsFinished()
         group.wait()
 
-        let finishSemaphore = DispatchSemaphore(value: 0)
-        writer.finishWriting { finishSemaphore.signal() }
-        finishSemaphore.wait()
+        if writer.status == .writing {
+            let finishSemaphore = DispatchSemaphore(value: 0)
+            writer.finishWriting { finishSemaphore.signal() }
+            finishSemaphore.wait()
+        }
         progress(1)
 
-        if writer.status == .failed {
+        if writer.status == .failed || writer.status == .cancelled {
+            try? FileManager.default.removeItem(at: outURL)
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "خطأ غير معروف")
         }
         if reader.status == .failed {
+            try? FileManager.default.removeItem(at: outURL)
             throw ExportError.readerFailed(reader.error?.localizedDescription ?? "خطأ غير معروف")
+        }
+        guard frameIndex > 0 else {
+            try? FileManager.default.removeItem(at: outURL)
+            throw ExportError.readerFailed("لم تُقرأ أي إطارات من الفيديو.")
         }
         return outURL
     }

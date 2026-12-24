@@ -14,6 +14,18 @@ enum VideoProcessor {
         return CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     }()
 
+    /// سياق مستقل للتصدير حتى لا يتنافس مع معاينة متوقفة/محرَّرة،
+    /// وبلا تخزين وسائط لتقليل ذروة الذاكرة.
+    static let exportContext: CIContext = {
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: [
+                .cacheIntermediates: false,
+                .priorityRequestLow: true
+            ])
+        }
+        return CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    }()
+
     private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
         min(max(v, lo), hi)
     }

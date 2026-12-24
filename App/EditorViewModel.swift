@@ -25,50 +25,76 @@ struct PickedMovie: Transferable {
     }
 }
 
-/// معاينة حية: يسحب إطارات من AVPlayer ويطبّق الفلاتر بـ Core Image.
+/// معاينة حية موثوقة:
+/// - الأساس AVPlayerLayer في الواجهة يعرض الفيديو دائمًا (صورة وصوت واتجاه صحيح)،
+///   فلا تظهر شاشة فارغة حتى لو فشل استخراج إطار مفلتر.
+/// - فوقه طبقة إطار مفلتر بـ Core Image تُسحب من AVPlayerItemVideoOutput
+///   وتُعرض فقط عندما تكون حديثة زمنيًا.
 @MainActor
 final class PreviewController: ObservableObject {
+    @Published private(set) var player: AVPlayer?
     @Published var frame: UIImage?
+    /// زمن الإطار المفلتر الحالي داخل الفيديو؛ -1 يعني لا إطار صالح.
+    @Published var frameTime: Double = -1
     @Published var isPlaying = false
     @Published var currentTime: Double = 0
 
-    private var player: AVPlayer?
     private var output: AVPlayerItemVideoOutput?
     private var displayLink: CADisplayLink?
     private var transform: CGAffineTransform = .identity
+    private var transformLoaded = false
     var preset: ColorPreset = ColorPreset.all[0]
     var adjustments = Adjustments()
     var smartDolby = false
     var dolbyIntensity: Double = 0.7
     private var lastPublishedSecond: Double = -1
+    private var lastRenderHostTime: Double = 0
+    private var needsFrameUntil: Double = 0
     private var loadGeneration = 0
 
     func load(url: URL) async {
         loadGeneration += 1
         let generation = loadGeneration
-        stop()
+        stop(clearFrame: true)
         transform = .identity
+        transformLoaded = false
         lastPublishedSecond = -1
+        lastRenderHostTime = 0
+        // إنشاء المشغّل فورًا حتى يعرض AVPlayerLayer الصورة دون انتظار فحص الاتجاه.
         let asset = AVURLAsset(url: url)
-        if let track = try? await asset.loadTracks(withMediaType: .video).first,
-           let t = try? await track.load(.preferredTransform) {
-            transform = t
-        }
-        guard generation == loadGeneration else { return }
         let item = AVPlayerItem(asset: asset)
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true
         ])
         item.add(out)
         output = out
         let p = AVPlayer(playerItem: item)
         p.actionAtItemEnd = .pause
+        p.automaticallyWaitsToMinimizeStalling = true
         player = p
-        frame = nil
         currentTime = 0
+        needsFrameUntil = CACurrentMediaTime() + 2.0
         startDisplayLink()
-        // إظهار أول إطار دون تشغيل.
-        p.seek(to: CMTime(seconds: 0.05, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        // إظهار أول إطار دون تشغيل؛ تسامح واسع حتى لا يفشل seek قبل الجاهزية،
+        // وعند اكتماله نطلب إطارًا مفلترًا قسريًا.
+        p.seek(to: CMTime(seconds: 0.1, preferredTimescale: 600),
+               toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+               toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in
+                self?.needsFrameUntil = CACurrentMediaTime() + 1.5
+                self?.renderCurrentFrame(force: true)
+            }
+        }
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let t = try? await track.load(.preferredTransform) {
+            guard generation == loadGeneration else { return }
+            transform = t
+        }
+        guard generation == loadGeneration else { return }
+        transformLoaded = true
+        needsFrameUntil = CACurrentMediaTime() + 1.5
+        renderCurrentFrame(force: true)
     }
 
     func playPause() {
@@ -76,35 +102,51 @@ final class PreviewController: ObservableObject {
         if isPlaying {
             player.pause()
             isPlaying = false
+            renderCurrentFrame(force: true)
         } else {
-            // إن كان عند النهاية، أعد من البداية بدل البقاء عالقًا.
             if let item = player.currentItem {
                 let end = CMTimeGetSeconds(item.duration)
                 let now = CMTimeGetSeconds(player.currentTime())
                 if end.isFinite, now.isFinite, end > 0, now >= end - 0.05 {
-                    player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+                    player.seek(to: .zero,
+                                toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                                toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { _ in }
                 }
             }
+            startDisplayLink()
             player.play()
             isPlaying = true
         }
     }
 
     func seek(to seconds: Double) {
-        guard seconds.isFinite else { return }
+        guard seconds.isFinite, let player else { return }
         let target = max(0, seconds)
-        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                     toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        // إبطال الإطار المفلتر القديم فورًا؛ طبقة المشغّل تعرض الموضع الصحيح
+        // حتى يصل إطار مفلتر جديد، فلا يغطي إطار قديم الصورة الحالية.
+        frame = nil
+        frameTime = -1
         currentTime = target
         lastPublishedSecond = target
+        needsFrameUntil = CACurrentMediaTime() + 2.0
+        startDisplayLink()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in
+                self?.needsFrameUntil = CACurrentMediaTime() + 1.5
+                self?.renderCurrentFrame(force: true)
+            }
+        }
     }
 
     func refreshFrame() {
+        needsFrameUntil = CACurrentMediaTime() + 1.0
         renderCurrentFrame(force: true)
     }
 
     private func startDisplayLink() {
-        displayLink?.invalidate()
+        guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick))
         link.preferredFramesPerSecond = 30
         link.add(to: .main, forMode: .common)
@@ -113,8 +155,6 @@ final class PreviewController: ObservableObject {
 
     @objc private func tick() {
         guard let player else { return }
-        // currentTime قد يكون indefinite (NaN) قبل الجاهزية؛ نشر NaN إلى
-        // Slider في SwiftUI سبب معروف للانهيار، لذا نتحقق ونخفف النشر.
         let seconds = CMTimeGetSeconds(player.currentTime())
         if seconds.isFinite, abs(seconds - lastPublishedSecond) > 0.05 {
             lastPublishedSecond = seconds
@@ -123,47 +163,83 @@ final class PreviewController: ObservableObject {
         if player.timeControlStatus == .paused, isPlaying {
             isPlaying = false
         }
-        renderCurrentFrame(force: false)
+        let now = CACurrentMediaTime()
+        let wantsFrame = isPlaying || frame == nil || now < needsFrameUntil
+        // حدّ تصيير الفلاتر إلى ~24 إطارًا/ثانية لتخفيف عبء المعالج والذاكرة.
+        if wantsFrame, now - lastRenderHostTime >= 1.0 / 24.0 {
+            renderCurrentFrame(force: frame == nil || now < needsFrameUntil)
+        }
     }
 
     private func renderCurrentFrame(force: Bool) {
-        guard let player, let output, let item = player.currentItem else { return }
-        let time = item.currentTime()
-        guard force || output.hasNewPixelBuffer(forItemTime: time) else { return }
-        guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
-        var image = CIImage(cvPixelBuffer: buffer)
-        guard image.extent.width.isFinite, image.extent.height.isFinite,
-              image.extent.width > 0, image.extent.height > 0 else { return }
-        if transform != .identity {
-            image = image.transformed(by: transform)
+        guard transformLoaded, let player, let output,
+              let item = player.currentItem else { return }
+        // الزمن الصحيح للإخراج هو زمن العنصر المقابل لزمن المضيف الحالي،
+        // لا item.currentTime() وحده (قد يتأخر عن الإطار المعروض فعليًا).
+        var itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+        if !itemTime.isValid || itemTime.isIndefinite {
+            itemTime = item.currentTime()
         }
-        if image.extent.origin != .zero {
-            image = image.transformed(by: CGAffineTransform(
-                translationX: -image.extent.origin.x, y: -image.extent.origin.y))
-        }
-        // تصغير للمعاينة السريعة.
-        let maxWidth: CGFloat = 960
-        if image.extent.width > maxWidth {
-            let s = maxWidth / image.extent.width
-            image = image.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        }
-        image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
-                                        smartDolby: smartDolby,
-                                        dolbyIntensity: dolbyIntensity)
-        guard image.extent.width.isFinite, image.extent.height.isFinite,
-              image.extent.width > 0, image.extent.height > 0 else { return }
-        if let cg = VideoProcessor.ciContext.createCGImage(image, from: image.extent) {
-            frame = UIImage(cgImage: cg)
+        guard itemTime.isValid, !itemTime.isIndefinite else { return }
+        if !force, !output.hasNewPixelBuffer(forItemTime: itemTime) { return }
+        autoreleasepool {
+            var displayTime = CMTime.invalid
+            guard let buffer = output.copyPixelBuffer(forItemTime: itemTime,
+                                                      itemTimeForDisplay: &displayTime) else { return }
+            var image = CIImage(cvPixelBuffer: buffer)
+            guard image.extent.width.isFinite, image.extent.height.isFinite,
+                  image.extent.width > 0, image.extent.height > 0 else { return }
+            if transform != .identity {
+                image = image.transformed(by: transform)
+            }
+            if image.extent.origin != .zero {
+                image = image.transformed(by: CGAffineTransform(
+                    translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+            }
+            // تصغير للمعاينة: حد أقصى 720 للضلع الطويل (عمودي وأفقي).
+            let maxSide: CGFloat = 720
+            let longest = max(image.extent.width, image.extent.height)
+            if longest > maxSide {
+                let scale = maxSide / longest
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            image = VideoProcessor.filtered(image, preset: preset, adj: adjustments,
+                                            smartDolby: smartDolby,
+                                            dolbyIntensity: dolbyIntensity)
+            guard image.extent.width.isFinite, image.extent.height.isFinite,
+                  image.extent.width > 0, image.extent.height > 0 else { return }
+            if let cg = VideoProcessor.ciContext.createCGImage(
+                image, from: image.extent, format: .RGBA8,
+                colorSpace: CGColorSpaceCreateDeviceRGB()) {
+                frame = UIImage(cgImage: cg)
+                let shown = displayTime.isValid && !displayTime.isIndefinite
+                    ? CMTimeGetSeconds(displayTime)
+                    : CMTimeGetSeconds(itemTime)
+                frameTime = shown.isFinite ? max(0, shown) : currentTime
+                lastRenderHostTime = CACurrentMediaTime()
+            }
         }
     }
 
-    func stop() {
+    /// إيقاف كامل وتحرير المشغّل.
+    func stop(clearFrame: Bool = true) {
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
         displayLink?.invalidate()
         displayLink = nil
         player = nil
         output = nil
         isPlaying = false
+        if clearFrame {
+            frame = nil
+            frameTime = -1
+        }
+    }
+
+    /// قبل التصدير: إيقاف المعاينة وتحرير فك الترميز والذاكرة، مع إبقاء
+    /// آخر إطار صغير كملصق خلف مؤشر التقدم بدل شاشة سوداء.
+    func stopForExport() {
+        stop(clearFrame: false)
     }
 }
 
@@ -187,6 +263,7 @@ final class EditorViewModel: ObservableObject {
     @Published var audioVolume: Double = 0.8
     @Published var muteOriginal = false
     @Published var fps: Int = 60
+    @Published var exportQuality: ExportQuality = .fullHD
     @Published var preserveOriginal = false {
         didSet { if preserveOriginal { smartDolby = false } }
     }
@@ -274,7 +351,7 @@ final class EditorViewModel: ObservableObject {
         isExporting = true
         exportProgress = 0
         exportedURL = nil
-        preview.stop()
+        preview.stopForExport()
         let settings = ExportSettings(
             sourceURL: sourceURL,
             preset: preset,
@@ -288,6 +365,7 @@ final class EditorViewModel: ObservableObject {
             audioVolume: audioVolume,
             muteOriginal: muteOriginal,
             fps: fps,
+            exportQuality: exportQuality,
             preserveOriginal: preserveOriginal,
             smartDolby: smartDolby,
             dolbyIntensity: dolbyIntensity,

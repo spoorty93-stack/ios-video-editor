@@ -26,6 +26,8 @@
 	<string>نحتاج الإذن لحفظ الفيديو بعد التصدير في مكتبة الصور.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>نحتاج الوصول إلى الصور لاستيراد الفيديوهات التي تريد تعديلها.</string>
+	<key>UILaunchScreen</key>
+	<dict/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

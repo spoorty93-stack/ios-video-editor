@@ -87,3 +87,19 @@ struct Template: Identifiable {
         Template(id: "authentic-square", name: "أصيل مربع", presetID: "authentic", aspect: .square, suggestedTitle: "على طبيعته")
     ]
 }
+
+/// دقة التصدير المفلتر. الافتراضي 1080p آمن للذاكرة على أجهزة مثل
+/// iPhone 11 Pro Max؛ الأصلية متاحة بحذر وبحدود حسب معدل الإطارات.
+enum ExportQuality: String, CaseIterable, Identifiable {
+    case hd720 = "720p"
+    case fullHD = "1080p"
+    case original = "الأصلية"
+    var id: String { rawValue }
+    var maxSide: CGFloat {
+        switch self {
+        case .hd720: return 1280
+        case .fullHD: return 1920
+        case .original: return 3840
+        }
+    }
+}

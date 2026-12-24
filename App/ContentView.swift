@@ -1,6 +1,8 @@
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
+import AVFoundation
+import UIKit
 
 /// أدوات الشريط السفلي على طراز CapCut.
 enum EditorTool: String, CaseIterable, Identifiable {
@@ -23,34 +25,84 @@ enum EditorTool: String, CaseIterable, Identifiable {
     }
 }
 
+/// طبقة المشغّل الأساسية: تعرض الفيديو دائمًا بالاتجاه الصحيح،
+/// حتى لو تأخر/فشل استخراج الإطار المفلتر فوقها.
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer?
+
+    final class PlayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer {
+            // layerClass مضمون أعلاه.
+            return layer as! AVPlayerLayer
+        }
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.backgroundColor = UIColor.black.cgColor
+        }
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            backgroundColor = .black
+            playerLayer.videoGravity = .resizeAspect
+        }
+    }
+
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView()
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ view: PlayerUIView, context: Context) {
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
+        }
+        view.playerLayer.videoGravity = .resizeAspect
+    }
+}
+
 struct ContentView: View {
     @StateObject private var vm = EditorViewModel()
     @State private var pickerItem: PhotosPickerItem?
     @State private var showVideoImporter = false
     @State private var showAudioImporter = false
     @State private var selectedTool: EditorTool = .edit
-    /// موضع مسح مؤقت أثناء سحب شريط التشغيل، حتى لا نرسل seek مع كل تحديث.
     @State private var scrubTime: Double?
 
+    private let accent = Color(red: 0.0, green: 0.83, blue: 0.72)
+    private let panelColor = Color(red: 0.07, green: 0.07, blue: 0.09)
+    private let barColor = Color(red: 0.05, green: 0.05, blue: 0.07)
+
     var body: some View {
-        // تخطيط ثابت بلا تمرير للصفحة كلها: المعاينة مثبتة في الأعلى دائمًا،
-        // والتمرير (إن لزم) داخل لوحة الأدوات فقط، فلا يختفي الفيديو عند النزول.
-        VStack(spacing: 0) {
-            topBar
-            previewArea
-                .layoutPriority(1)
-            if vm.sourceURL != nil {
-                transportBar
-                timelineStrip
-                Divider().overlay(Color(white: 0.2))
-                toolPanel
-                    .frame(height: 218)
-            } else {
-                importArea
-                Spacer(minLength: 0)
+        GeometryReader { geo in
+            // تخطيط ملء الشاشة محسوب من حجم الشاشة الفعلي:
+            // المعاينة تأخذ كل الارتفاع المتبقي (ليست مربعًا ثابتًا)،
+            // ولوحة الأدوات مدمجة لا تزاحمها.
+            let panelHeight = min(196, max(152, geo.size.height * 0.215))
+            let chromeHeight: CGFloat = 48 + 96 + panelHeight + 22 + 60
+            let previewHeight = vm.sourceURL == nil
+                ? max(280, geo.size.height - 48 - 22 - 60)
+                : max(260, geo.size.height - chromeHeight)
+
+            VStack(spacing: 0) {
+                topBar
+                    .frame(height: 48)
+                previewArea
+                    .frame(width: geo.size.width, height: previewHeight)
+                if vm.sourceURL != nil {
+                    transportAndTimeline
+                        .frame(height: 96)
+                    toolPanel
+                        .frame(height: panelHeight)
+                }
+                statusLine
+                    .frame(height: 22)
+                bottomToolbar
+                    .frame(height: 60)
             }
-            statusLine
-            bottomToolbar
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -101,152 +153,220 @@ struct ContentView: View {
     // MARK: - الشريط العلوي
 
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             PhotosPicker(selection: $pickerItem, matching: .videos) {
-                Image(systemName: "plus.circle.fill").font(.title3)
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(accent)
             }
             Button { showVideoImporter = true } label: {
-                Image(systemName: "folder").font(.title3)
+                Image(systemName: "folder")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.white)
             }
             Spacer()
-            Text("محرر الفيديو").font(.headline)
+            VStack(spacing: 0) {
+                Text("محرر الفيديو").font(.headline)
+                if vm.sourceURL != nil {
+                    Text(vm.sourceInfo.summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer()
-            Button {
-                // يفتح لوحة التصدير لمراجعة الإعدادات قبل البدء.
-                selectedTool = .export
-            } label: {
+            Button { selectedTool = .export } label: {
                 Text("تصدير")
                     .font(.subheadline.bold())
-                    .padding(.horizontal, 16).padding(.vertical, 7)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
                     .background(vm.sourceURL == nil || vm.isExporting
-                                ? Color(white: 0.25) : Color.accentColor)
-                    .foregroundStyle(.white)
+                                ? Color(white: 0.25) : accent)
+                    .foregroundStyle(.black)
                     .clipShape(Capsule())
             }
             .disabled(vm.sourceURL == nil || vm.isExporting)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .background(barColor)
     }
 
-    // MARK: - المعاينة المثبتة
+    // MARK: - المعاينة
+
+    /// الإطار المفلتر يُعرض فقط إن كان حديثًا؛ وإلا تظهر طبقة المشغّل الأساسية.
+    private var filteredFrameIsFresh: Bool {
+        guard vm.preview.frame != nil, vm.preview.frameTime >= 0 else { return false }
+        if vm.isExporting { return true }
+        if vm.preview.isPlaying { return true }
+        return abs(vm.preview.frameTime - vm.preview.currentTime) < 0.75
+    }
 
     private var previewArea: some View {
         ZStack {
-            Color(white: 0.05)
-            if let frame = vm.preview.frame {
+            Color.black
+            // الأساس: فيديو حقيقي دائمًا عند وجود مصدر.
+            PlayerLayerView(player: vm.preview.player)
+            if filteredFrameIsFresh, let frame = vm.preview.frame {
                 Image(uiImage: frame)
                     .resizable()
                     .scaledToFit()
-            } else {
+            }
+            if vm.sourceURL == nil {
+                emptyState
+            } else if vm.preview.player == nil, !vm.isExporting, vm.preview.frame == nil {
                 VStack(spacing: 8) {
-                    Image(systemName: "film")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
-                    Text(vm.sourceURL == nil ? "اختر فيديو للبدء" : "جارٍ تحميل المعاينة…")
-                        .foregroundStyle(.secondary)
+                    ProgressView()
+                    Text("جارٍ تحميل المعاينة…").foregroundStyle(.secondary)
                 }
             }
-            if vm.smartDolby {
-                VStack {
-                    HStack {
-                        Text("Dolby Vision ذكي")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Color.black.opacity(0.55))
-                            .foregroundStyle(.white)
-                            .clipShape(Capsule())
-                        Spacer()
+            // شارات علوية
+            VStack {
+                HStack(spacing: 8) {
+                    if vm.smartDolby {
+                        chip("Dolby Vision ذكي", color: accent)
+                    }
+                    if vm.preserveOriginal {
+                        chip("حفاظ على الأصلي", color: .orange)
                     }
                     Spacer()
+                    if vm.sourceURL != nil {
+                        chip(vm.aspect.rawValue, color: .white)
+                    }
                 }
-                .padding(10)
+                Spacer()
+                if !vm.title.trimmingCharacters(in: .whitespaces).isEmpty, !vm.isExporting {
+                    Text(vm.title)
+                        .font(.headline.bold())
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.8), radius: 6, y: 2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 14)
+                }
+            }
+            .padding(10)
+            if vm.isExporting {
+                Color.black.opacity(0.45)
+                VStack(spacing: 10) {
+                    ProgressView(value: min(max(vm.exportProgress, 0), 1))
+                        .progressViewStyle(.circular)
+                        .tint(accent)
+                        .scaleEffect(1.4)
+                    Text(String(format: "جارٍ التصدير… %.0f%%", vm.exportProgress * 100))
+                        .font(.subheadline.bold())
+                    Text("ابقَ داخل التطبيق حتى ينتهي")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
     }
 
-    private var importArea: some View {
-        HStack(spacing: 12) {
-            PhotosPicker(selection: $pickerItem, matching: .videos) {
-                Label("من الصور", systemImage: "photo.on.rectangle")
-                    .frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            .buttonStyle(.borderedProminent)
-            Button { showVideoImporter = true } label: {
-                Label("من الملفات", systemImage: "folder")
-                    .frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            .buttonStyle(.bordered)
-        }
-        .padding()
+    private func chip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Color.black.opacity(0.55))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
     }
 
-    // MARK: - التشغيل والخط الزمني
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 52))
+                .foregroundStyle(accent)
+            Text("اختر فيديو للبدء")
+                .font(.title3.bold())
+            Text("معاينة كاملة الشاشة، ألوان احترافية،\nوتصدير بمعدل إطارات ثابت")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                PhotosPicker(selection: $pickerItem, matching: .videos) {
+                    Label("من الصور", systemImage: "photo.on.rectangle")
+                        .font(.headline)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(accent)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                }
+                Button { showVideoImporter = true } label: {
+                    Label("من الملفات", systemImage: "folder")
+                        .font(.headline)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(Color(white: 0.16))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                }
+            }
+        }
+        .padding(24)
+    }
+
+    // MARK: - التشغيل والقص
 
     private var safeDuration: Double {
         let d = vm.sourceInfo.duration
         return d.isFinite && d > 0.1 ? d : 0.1
     }
 
-    private var transportBar: some View {
-        HStack(spacing: 12) {
-            Button { vm.preview.playPause() } label: {
-                Image(systemName: vm.preview.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 34))
-            }
-            Text(String(format: "%.1f / %.1f", scrubTime ?? vm.preview.currentTime, safeDuration))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Slider(value: Binding(
-                get: { min(max(scrubTime ?? vm.preview.currentTime, 0), safeDuration) },
-                set: { scrubTime = $0 }
-            ), in: 0...safeDuration) { editing in
-                if !editing, let t = scrubTime {
-                    vm.preview.seek(to: t)
-                    scrubTime = nil
+    private var transportAndTimeline: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 10) {
+                Button { vm.preview.playPause() } label: {
+                    Image(systemName: vm.preview.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(accent)
                 }
-            }
-            Text(vm.sourceInfo.summary)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 4)
-    }
-
-    /// شريط قص مدمج أسفل المعاينة كما في CapCut.
-    private var timelineStrip: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "film.stack").foregroundStyle(.secondary)
-            VStack(spacing: 0) {
-                HStack {
-                    Text(String(format: "قص: %.1f ← %.1f ث", vm.trimStart, vm.trimEnd))
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Spacer()
-                    Text(String(format: "الإخراج %.1f ث • %.2f×",
-                                max(0, vm.trimEnd - vm.trimStart) / max(0.1, vm.speed), vm.speed))
-                        .font(.caption2).foregroundStyle(.secondary)
+                .disabled(vm.isExporting)
+                Text(String(format: "%.1f", scrubTime ?? vm.preview.currentTime))
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 36)
+                Slider(value: Binding(
+                    get: { min(max(scrubTime ?? vm.preview.currentTime, 0), safeDuration) },
+                    set: { scrubTime = $0 }
+                ), in: 0...safeDuration) { editing in
+                    if !editing, let t = scrubTime {
+                        vm.preview.seek(to: t)
+                        scrubTime = nil
+                    }
                 }
-                // مقبضا بداية/نهاية القص
+                .tint(accent)
+                Text(String(format: "%.1f", safeDuration))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36)
+            }
+            HStack(spacing: 10) {
+                Text("البداية").font(.caption2).foregroundStyle(.secondary)
                 Slider(value: Binding(
                     get: { min(vm.trimStart, safeDuration) },
                     set: { vm.trimStart = min($0, max(0, vm.trimEnd - 0.2)) }
                 ), in: 0...safeDuration)
+                .tint(.white)
+                Text("النهاية").font(.caption2).foregroundStyle(.secondary)
                 Slider(value: Binding(
                     get: { min(max(vm.trimEnd, 0), safeDuration) },
                     set: { vm.trimEnd = max($0, min(safeDuration, vm.trimStart + 0.2)) }
                 ), in: 0...safeDuration)
+                .tint(.white)
             }
+            HStack {
+                Text(String(format: "قص %.1f ← %.1f ث", vm.trimStart, vm.trimEnd))
+                Spacer()
+                Text(String(format: "الإخراج %.1f ث • %.2f×",
+                            max(0, vm.trimEnd - vm.trimStart) / max(0.1, vm.speed), vm.speed))
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
-        .background(Color(white: 0.09))
+        .background(barColor)
     }
 
-    // MARK: - لوحة الأدوات المتغيرة
+    // MARK: - لوحة الأدوات
 
     @ViewBuilder
     private var toolPanel: some View {
@@ -265,7 +385,7 @@ struct ContentView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .background(Color(white: 0.07))
+        .background(panelColor)
     }
 
     private var editPanel: some View {
@@ -309,7 +429,7 @@ struct ContentView: View {
         Group {
             TextField("نص عنوان يُحرق في الفيديو (اختياري)", text: $vm.title)
                 .textFieldStyle(.roundedBorder)
-            Text("يظهر النص أسفل الإطار في الفيديو المصدَّر. اتركه فارغًا لعدم إضافة نص.")
+            Text("يظهر النص أسفل الإطار في المعاينة والفيديو المصدَّر. اتركه فارغًا لعدم إضافة نص.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -324,8 +444,8 @@ struct ContentView: View {
                                 .font(.subheadline.bold())
                                 .padding(.horizontal, 18).padding(.vertical, 10)
                                 .background(vm.preset.id == preset.id
-                                            ? Color.accentColor : Color(white: 0.16))
-                                .foregroundStyle(.white)
+                                            ? accent : Color(white: 0.16))
+                                .foregroundStyle(vm.preset.id == preset.id ? .black : .white)
                                 .clipShape(Capsule())
                         }
                     }
@@ -370,6 +490,17 @@ struct ContentView: View {
 
     private var exportPanel: some View {
         Group {
+            Text("الدقة").font(.subheadline)
+            Picker("الدقة", selection: $vm.exportQuality) {
+                ForEach(ExportQuality.allCases) { quality in
+                    Text(quality.rawValue).tag(quality)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text("1080p هو الخيار الآمن والمُوصى به. «الأصلية» أثقل على الذاكرة وقد تُحدّ تلقائيًا عند 60/120 إطارًا لتجنب الانهيار.")
+                .font(.caption2).foregroundStyle(.secondary)
+
+            Text("معدل الإطارات الثابت").font(.subheadline)
             Picker("معدل الإطارات الثابت", selection: $vm.fps) {
                 Text("30 fps").tag(30)
                 Text("60 fps").tag(60)
@@ -397,15 +528,18 @@ struct ContentView: View {
                     Text(String(format: "جارٍ التصدير… %.0f%%", vm.exportProgress * 100))
                         .font(.caption)
                 }
+                .tint(accent)
             }
 
             Button { vm.export() } label: {
                 Label("تصدير الفيديو", systemImage: "film.stack")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 8)
+                    .background(vm.isExporting ? Color(white: 0.25) : accent)
+                    .foregroundStyle(.black)
+                    .clipShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
             .disabled(vm.isExporting)
 
             if vm.exportedURL != nil {
@@ -431,15 +565,15 @@ struct ContentView: View {
         Text(vm.statusMessage)
             .font(.caption2)
             .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .multilineTextAlignment(.center)
+            .lineLimit(1)
+            .truncationMode(.tail)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 12)
-            .padding(.vertical, 4)
+            .background(barColor)
     }
 
     private var bottomToolbar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             ForEach(EditorTool.allCases) { tool in
                 Button {
                     selectedTool = tool
@@ -449,13 +583,17 @@ struct ContentView: View {
                         Text(tool.rawValue).font(.caption2)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .foregroundStyle(selectedTool == tool ? Color.accentColor : Color.secondary)
+                    .padding(.vertical, 7)
+                    .background(selectedTool == tool
+                                ? accent.opacity(0.16) : Color.clear)
+                    .foregroundStyle(selectedTool == tool ? accent : Color.secondary)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .disabled(vm.sourceURL == nil && tool != .edit)
             }
         }
-        .background(Color(white: 0.09))
+        .padding(.horizontal, 8)
+        .background(barColor)
     }
 
     private func sliderRow(title: String, value: Binding<Double>,
@@ -469,6 +607,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Slider(value: value, in: range)
+                .tint(accent)
         }
     }
 }

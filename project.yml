@@ -32,6 +32,7 @@ targets:
         LSRequiresIPhoneOS: true
         NSPhotoLibraryUsageDescription: "نحتاج الوصول إلى الصور لاستيراد الفيديوهات التي تريد تعديلها."
         NSPhotoLibraryAddUsageDescription: "نحتاج الإذن لحفظ الفيديو بعد التصدير في مكتبة الصور."
+        UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
