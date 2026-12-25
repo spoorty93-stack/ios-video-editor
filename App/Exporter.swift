@@ -355,16 +355,25 @@ enum Exporter {
         // الكاتب
         let outURL = outputURL(extension: "mp4")
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = false
+        // نسخة تيك توك: faststart يسهّل على المنصة قراءة الملف ورفعه.
+        writer.shouldOptimizeForNetworkUse = settings.socialSDRExport
 
         // بتريت عالٍ: ~0.22 بت/بكسل/إطار HEVC (1080p60 ≈ 27.4Mbps،
         // ‏4K30 ≈ 54.7Mbps) حتى لا ينعّم المرمّز التفاصيل في الحركة.
-        let bitrate = Int(min(90_000_000, max(8_000_000,
-            Double(size.width * size.height) * Double(fps) * 0.22)))
+        // نسخة تيك توك وكاب كت أعلى (~0.35، أي 1080p60 ≈ 43.5Mbps
+        // بسقف 60Mbps): المنصات تعيد ضغط الفيديو عند النشر، فكلما
+        // كان المصدر أنظف بقي الوضوح بعد ضغطها أفضل.
+        let bitsPerPixel = settings.socialSDRExport ? 0.35 : 0.22
+        let bitrateCap = settings.socialSDRExport ? 60_000_000.0 : 90_000_000.0
+        let bitrate = Int(min(bitrateCap, max(8_000_000,
+            Double(size.width * size.height) * Double(fps) * bitsPerPixel)))
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
-            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+            // إطار مفتاحي كل ثانية في نسخة تيك توك: استرجاع أسرع
+            // للتفاصيل بعد تغيّر المشهد وضغط المنصة، والبتريت العالي
+            // يغطي كلفته. غيرها كل ثانيتين كالمعتاد.
+            AVVideoMaxKeyFrameIntervalKey: settings.socialSDRExport ? fps : fps * 2,
             AVVideoAllowFrameReorderingKey: true
         ]
         compression[AVVideoProfileLevelKey] = isHDR

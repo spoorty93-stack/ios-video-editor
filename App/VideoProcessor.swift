@@ -655,6 +655,11 @@ enum VideoProcessor {
             kCIInputContrastKey: 1.0 + 0.02 * i,
             kCIInputBrightnessKey: 0.0
         ])
+        // وضوح طبيعي خفيف جدًا (سطوع فقط، بلا تنعيم وبلا حدة
+        // مصطنعة أو هالات) يعوّض ما يبتلعه ضغط المنصات عند النشر.
+        image = apply("CISharpenLuminance", to: image, [
+            "inputSharpness": 0.15
+        ])
         return image.cropped(to: extent)
     }
 
