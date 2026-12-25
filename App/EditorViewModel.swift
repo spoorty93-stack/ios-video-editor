@@ -51,6 +51,10 @@ final class PreviewController: ObservableObject {
     /// تحليل مشاهد تكيفي بأسلوب Dolby Vision (زر مستقل).
     var sceneDolby = false
     var sceneIntensity: Double = 0.8
+    /// نسخة تيك توك وكاب كت SDR: المعاينة تعرض نفس تضمين الإضاءة
+    /// الذي سيُصدَّر، وبفضاء ألوان 709، حتى يرى المستخدم النتيجة.
+    var socialSDRExport = false
+    var sourceIsHDR = false
     private let sceneAnalyzer = SceneDolbyAnalyzer()
     /// المعاينة تعرض الفيديو الأصلي كما هو عبر AVPlayerLayer؛ الإطار
     /// المفلتر لا يُصيَّر ولا يغطيها إلا عند اختيار المستخدم فلترًا أو
@@ -226,11 +230,18 @@ final class PreviewController: ObservableObject {
                                             presetIntensity: presetIntensity,
                                             sceneParams: sceneParams,
                                             sceneIntensity: sceneIntensity)
+            if socialSDRExport {
+                let intensity = sceneDolby ? sceneIntensity
+                    : (smartDolby ? dolbyIntensity : 0.65)
+                image = VideoProcessor.bakedSocialSDR(
+                    image, intensity: intensity, sourceIsHDR: sourceIsHDR)
+            }
             guard image.extent.width.isFinite, image.extent.height.isFinite,
                   image.extent.width > 0, image.extent.height > 0 else { return }
             if let cg = VideoProcessor.ciContext.createCGImage(
                 image, from: image.extent, format: .RGBA8,
-                colorSpace: CGColorSpace(name: CGColorSpace.displayP3)
+                colorSpace: CGColorSpace(name: socialSDRExport
+                    ? CGColorSpace.itur_709 : CGColorSpace.displayP3)
                     ?? CGColorSpaceCreateDeviceRGB()) {
                 frame = UIImage(cgImage: cg)
                 let shown = displayTime.isValid && !displayTime.isIndefinite
@@ -297,6 +308,7 @@ final class EditorViewModel: ObservableObject {
             if preserveOriginal {
                 smartDolby = false
                 sceneDolby = false
+                socialSDRExport = false
                 aiUpscale = false
                 aiDeblur = false
             }
@@ -323,6 +335,15 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var sceneIntensity: Double = 0.8 {
         didSet { syncPreview() }
+    }
+    /// نسخة تيك توك وكاب كت (إضاءة ثابتة): تصدير SDR Rec.709
+    /// مضمّن الإضاءة بدل HDR10/PQ. تعمل مع Dolby الذكي/تحليل
+    /// المشاهد والفلاتر وAI، وتتعارض فقط مع الحفاظ على الأصلي.
+    @Published var socialSDRExport = false {
+        didSet {
+            if socialSDRExport { preserveOriginal = false }
+            syncPreview()
+        }
     }
     /// توضيح زوم طبيعي عند التصدير فقط (استرجاع لطيف بلا حدة زائدة، أبطأ وأثقل
     /// على البطارية/الحرارة). لا يؤثر في المعاينة.
@@ -416,6 +437,7 @@ final class EditorViewModel: ObservableObject {
             || adjustments != Adjustments()
             || smartDolby
             || sceneDolby
+            || socialSDRExport
     }
 
     private func syncPreview() {
@@ -427,6 +449,8 @@ final class EditorViewModel: ObservableObject {
         preview.dolbyIntensity = dolbyIntensity
         preview.sceneDolby = sceneDolby
         preview.sceneIntensity = sceneIntensity
+        preview.socialSDRExport = socialSDRExport
+        preview.sourceIsHDR = sourceInfo.isHDR
         preview.refreshFrame()
     }
 
@@ -519,6 +543,7 @@ final class EditorViewModel: ObservableObject {
             dolbyIntensity: dolbyIntensity,
             sceneDolby: sceneDolby,
             sceneIntensity: sceneIntensity,
+            socialSDRExport: socialSDRExport,
             advancedZoomExport: advancedZoomExport,
             aiUpscale: aiUpscale,
             aiDeblur: aiDeblur,
@@ -527,7 +552,9 @@ final class EditorViewModel: ObservableObject {
         )
         statusMessage = preserveOriginal
             ? "جارٍ التصدير دون معالجة للحفاظ على Dolby Vision الأصلي…"
-            : (aiUpscale && aiDeblur
+            : (socialSDRExport
+               ? "جارٍ تصدير نسخة تيك توك وكاب كت (SDR بإضاءة ثابتة)… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
+               : (aiUpscale && aiDeblur
                ? "جارٍ التصدير بنموذجي AI (إزالة غواشة + Upscale)… بطيء جدًا ويسخّن الجهاز، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                : (aiUpscale
                ? "جارٍ التصدير بـ AI Upscale (Real-ESRGAN)… بطيء ويسخّن الجهاز، يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
@@ -539,7 +566,7 @@ final class EditorViewModel: ObservableObject {
                   ? "جارٍ التصدير بتحليل المشاهد التكيفي (HDR10/PQ)… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
                   : (smartDolby
                   ? "جارٍ التصدير بمعالجة Dolby Vision الذكية (HDR10/PQ)… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك."
-                  : "جارٍ التصدير… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك حتى ينتهي."))))))
+                  : "جارٍ التصدير… يمكنك الخروج من التطبيق وسيحاول إكمال التصدير بالخلفية وإشعارك حتى ينتهي.")))))))
         Task {
             do {
                 let url = try await Exporter.export(settings: settings,

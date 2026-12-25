@@ -332,6 +332,9 @@ struct ContentView: View {
                         if vm.smartDolby {
                             chip("Dolby Vision ذكي", color: accent)
                         }
+                        if vm.socialSDRExport {
+                            chip("تيك توك وكاب كت SDR", color: accent)
+                        }
                         if vm.preserveOriginal {
                             chip("حفاظ على الأصلي", color: .orange)
                         }
@@ -671,6 +674,10 @@ struct ContentView: View {
                 Text("يحلّل توزيع إضاءة كل مشهد (ظلال ووسيط وقمم وتشبع) ويشتق منحنى إضاءة خاصًا به: رفع ظلال وحماية قمم وتعريض تكيفي، مع تنعيم زمني حتى لا يومض بين المشاهد. يظهر في المعاينة ويُصدَّر HDR10 بصيغة HEVC Main10 ‏BT.2020/PQ. هذا تحليل مشاهد على الجهاز بأسلوب Dolby Vision، وليس بيانات Dolby Vision ديناميكية أصلية.")
                     .font(.caption2).foregroundStyle(.orange)
             }
+
+            Toggle("نسخة تيك توك وكاب كت (إضاءة ثابتة)", isOn: $vm.socialSDRExport)
+            Text("HDR للاستديو والشاشات الداعمة، ونسخة تيك توك للإضاءة الثابتة بالنشر: تيك توك وكاب كت يحوّلان HDR إلى SDR فينخفض السطوع، فهذه النسخة تضمّن الإضاءة والألوان في SDR Rec.709 قبل التصدير وتبقى قريبة مما تراه هنا. تعمل مع Dolby الذكي وتحليل المشاهد والفلاتر وAI، والمعاينة تعرض نتيجتها تقريبًا.")
+                .font(.caption2).foregroundStyle(vm.socialSDRExport ? .orange : .secondary)
 
             Toggle("توضيح زوم طبيعي عند التصدير (بدون حدة زائدة)", isOn: $vm.advancedZoomExport)
             if vm.advancedZoomExport {

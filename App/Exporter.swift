@@ -30,6 +30,11 @@ struct ExportSettings {
     /// ديناميكية أصلية.
     var sceneDolby: Bool = false
     var sceneIntensity: Double = 0.8
+    /// نسخة تيك توك وكاب كت: نفس المعالجة الذكية/تحليل المشاهد لكن
+    /// الإضاءة والألوان مضمّنة في SDR Rec.709 (tone mapping وتعويض
+    /// سطوع) بدل HDR10/PQ، حتى لا تخفض تلك التطبيقات السطوع عند
+    /// تحويلها HDR إلى SDR. إيقافه يبقي HDR للاستديو كما كان.
+    var socialSDRExport: Bool = false
     /// توضيح زوم طبيعي عند التصدير: استرجاع لطيف بلا حدة حواف
     /// على دقة داخلية أعلى (أبطأ). ليست نموذج ذكاء اصطناعي؛ انظر
     /// VideoProcessor.advancedZoomReconstruct.
@@ -276,9 +281,13 @@ enum Exporter {
         // أجهزة مثل iPhone 11 Pro Max من قتل النظام للتطبيق.
         let size = outputSize(source: settings.sourceInfo, aspect: settings.aspect,
                               quality: settings.exportQuality, fps: fps)
-        // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR.
-        let isHDR = settings.smartDolby || settings.sceneDolby
-            || settings.sourceInfo.isHDR
+        // الوضع الذكي يفرض إخراج HDR حتى لو كان المصدر SDR، إلا في
+        // نسخة تيك توك وكاب كت: تُفرض SDR Rec.709 دائمًا (BGRA
+        // وبروفايل Main ووسوم 709 وتصيير 709 أدناه) مع تضمين
+        // الإضاءة في الإطار نفسه قبل الترميز.
+        let isHDR = !settings.socialSDRExport
+            && (settings.smartDolby || settings.sceneDolby
+                || settings.sourceInfo.isHDR)
 
         // القارئ
         let reader = try AVAssetReader(asset: composition)
@@ -610,6 +619,17 @@ enum Exporter {
                     kCIInputRadiusKey: 1.0,
                     kCIInputIntensityKey: 0.25
                 ]).cropped(to: renderRect)
+            }
+            if settings.socialSDRExport {
+                // تضمين الإضاءة SDR بعد كل المعالجات (فلاتر/Dolby/
+                // AI/توضيح زوم) وقبل العنوان، فلا تعيد أي خطوة
+                // لاحقة رفع المدى إلى HDR. القوة تتبع وضع Dolby
+                // المفعّل، أو قيمة متوسطة إن فُعّلت النسخة وحدها.
+                let intensity = settings.sceneDolby ? settings.sceneIntensity
+                    : (settings.smartDolby ? settings.dolbyIntensity : 0.65)
+                image = VideoProcessor.bakedSocialSDR(
+                    image, intensity: intensity,
+                    sourceIsHDR: settings.sourceInfo.isHDR)
             }
             if let title {
                 image = title.composited(over: image).cropped(to: renderRect)

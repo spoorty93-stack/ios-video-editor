@@ -597,6 +597,67 @@ enum VideoProcessor {
         return image.cropped(to: inputExtent)
     }
 
+    /// تضمين الإضاءة والألوان في SDR Rec.709 لنسخة تيك توك وكاب كت:
+    /// تلك التطبيقات تحوّل HDR/PQ إلى SDR فتخفض السطوع، لذا نطبّق
+    /// التحويل بأنفسنا هنا (tone mapping + تعويض سطوع مدروس) ونصدّر
+    /// SDR موسومًا 709، فتثبت الإضاءة عند النشر قريبًا مما بالاستديو.
+    /// - Parameter sourceIsHDR: إن كان المصدر HDR حقيقيًا نضغط مداه
+    ///   أولًا بـ CIToneMapHeadroom (iOS 18+، وبديل يدوي قبله)؛ أما
+    ///   المعالجة الذكية من مصدر SDR فمداها ضمن SDR أصلًا، وضغطه
+    ///   سيُظلمه، فيكفي تعويض السطوع.
+    /// - Parameter intensity: قوة المعالجة الذكية/تحليل المشاهد 0...1.
+    static func bakedSocialSDR(_ input: CIImage, intensity: Double,
+                               sourceIsHDR: Bool) -> CIImage {
+        let extent = input.extent
+        guard extent.width.isFinite, extent.height.isFinite,
+              extent.width > 0, extent.height > 0 else { return input }
+        let i = clamp(intensity, 0.35, 1)
+        var image = input
+        if sourceIsHDR {
+            if CIFilter(name: "CIToneMapHeadroom") != nil {
+                // مدى مصدر تقريبي لفيديو آيفون HDR/Dolby Vision
+                // (قمة ~4 أضعاف أبيض SDR) يُضغط إلى هدف SDR ‏1.0
+                // بمنحنى آبل نفسه بدل قصّ القمم أو إظلام الوسطيات.
+                image = apply("CIToneMapHeadroom", to: image, [
+                    "inputSourceHeadroom": 4.0,
+                    "inputTargetHeadroom": 1.0
+                ])
+            } else {
+                // بديل iOS 17: ضغط قمم ورفع ظلال يدويًا.
+                image = apply("CIHighlightShadowAdjust", to: image, [
+                    "inputShadowAmount": 0.35,
+                    "inputHighlightAmount": 0.55,
+                    "inputRadius": 0.0
+                ])
+            }
+        }
+        // تعويض سطوع: رفع وسطيات بمنحنى ناعم مع انحدار قمم
+        // (rolloff) حتى لا تحترق الإضاءات العالية، وتعريض خفيف،
+        // وحيوية/تشبع بسيطان يعوّضان بهتان تحويل المنصات.
+        image = apply("CIToneCurve", to: image, [
+            "inputPoint0": CIVector(x: 0, y: 0.008 * i),
+            "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.045 * i),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5 + 0.05 * i),
+            "inputPoint3": CIVector(x: 0.75, y: 0.75 + 0.028 * i),
+            "inputPoint4": CIVector(x: 1, y: 1 - 0.015 * i)
+        ])
+        image = apply("CIExposureAdjust", to: image, [
+            kCIInputEVKey: 0.10 + 0.12 * i
+        ])
+        image = apply("CIHighlightShadowAdjust", to: image, [
+            "inputShadowAmount": 0.18 * i,
+            "inputHighlightAmount": 1.0 - 0.18 * i,
+            "inputRadius": 0.0
+        ])
+        image = apply("CIVibrance", to: image, ["inputAmount": 0.12 * i])
+        image = apply("CIColorControls", to: image, [
+            kCIInputSaturationKey: 1.0 + 0.03 * i,
+            kCIInputContrastKey: 1.0 + 0.02 * i,
+            kCIInputBrightnessKey: 0.0
+        ])
+        return image.cropped(to: extent)
+    }
+
     /// تصيير عنوان نصي كصورة شفافة بحجم الإطار ليُدمج فوق الفيديو عند التصدير.
     static func titleImage(text: String, size: CGSize) -> CIImage? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
